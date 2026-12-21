@@ -1,0 +1,8 @@
+# Jython이 로드 시 생성하는 컴파일 캐시
+*$py.class
+*.class
+*.pyc
+__pycache__/
+# 로컬 테스트용 Jython jar
+*.jar
+.DS_Store

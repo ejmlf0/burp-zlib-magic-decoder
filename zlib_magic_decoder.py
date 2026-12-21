@@ -1,0 +1,629 @@
+# -*- coding: utf-8 -*-
+"""
+Zlib Magic Decoder (Burp Suite / Jython 2.7)
+
+솔루션 전용 하드코딩 없이, HTTP 바디 앞부분(SCAN_LIMIT 바이트)에서
+압축 스트림 시그니처를 찾아 자동으로 풀어주는 범용 디코더.
+
+  - zlib  : CMF/FLG 헤더 규칙 검사 ((CMF*256+FLG) % 31 == 0, CM=8)
+            -> 78 01 / 78 5E / 78 9C / 78 DA 및 기타 윈도우 크기 전부
+            -> Inflater 가 Adler-32 까지 검증하므로 오탐 거의 없음
+  - gzip  : 1F 8B 08 + 헤더 플래그 파싱 + CRC32 검증
+
+압축 스트림 앞의 비압축 영역(prefix)과 뒤의 잔여 데이터(suffix)는
+그대로 보존했다가 재압축 시 다시 붙인다.
+
+기능
+  1) 메시지 에디터 탭 "Zlib Decoded" : 요청/응답 평문 보기·편집
+     (요청 탭에서 수정하면 자동 재압축 + prefix/suffix 복원)
+     (바이너리 평문은 읽기 전용 + 경고 배너)
+  2) Proxy 요청 자동 디코딩 -> 서버로 나갈 때 마커 헤더를 보고 재압축
+  3) Repeater/Intruder/Scanner 응답 자동 디코딩
+
+마커 헤더 (v2)
+  X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; ce=gzip; pre=<b64>; suf=<b64>; crc=xxxxxxxx
+  X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; id=<16hex>; crc=xxxxxxxx
+    - prefix/suffix 가 INLINE_LIMIT 이하이면 헤더에 인라인(Burp 재시작·저장 탭에도 안전)
+    - 초과하면 내부 LRU 캐시 ID 만 기록 (헤더 크기 고정)
+    - ce : 디코딩하면서 제거한 Content-Encoding 값 (재압축 시 복원)
+    - crc: 위 필드들의 CRC32. 깨지면 재압축하지 않고 경고만 남김
+"""
+
+from burp import IBurpExtender, IHttpListener, IProxyListener
+from burp import IMessageEditorTabFactory, IMessageEditorTab
+
+from java.io import ByteArrayOutputStream
+from java.util import Arrays, UUID
+from java.util.zip import Inflater, Deflater, GZIPOutputStream, CRC32
+from java.lang import String as JString
+from javax.swing import JPanel, JLabel, BorderFactory
+from java.awt import BorderLayout, Color
+from collections import OrderedDict
+import threading
+import jarray
+
+# ============================================================
+# 설정
+# ============================================================
+EXT_NAME = "Zlib Magic Decoder"
+
+AUTO_DECODE_PROXY_REQUESTS = True   # Proxy 요청을 평문으로 바꿔 히스토리에 남김 (서버로는 재압축해서 전송)
+DECODE_RESPONSES_IN_TOOLS = True    # Repeater/Intruder/Scanner 등의 응답을 평문으로 치환
+IN_SCOPE_ONLY = True                # Target Scope 에 있는 대상만 자동 처리 (탭은 항상 동작)
+AUTO_DECODE_BINARY = True           # 평문이 바이너리여도 Proxy 자동 디코딩할지 (False 면 탭에서만 봄)
+
+SCAN_LIMIT = 2048                   # 바디 앞에서 시그니처를 찾을 최대 범위(바이트)
+MIN_STREAM_LEN = 8                  # 이보다 짧은 스트림은 무시 (오탐 방지)
+MAX_DECODED = 64 * 1024 * 1024      # 압축 해제 최대 크기 (zip bomb 방지)
+ALLOW_GZIP = True
+VERBOSE = False
+
+MARKER = "X-Zlib-Decoder"           # 디코딩된 메시지에 붙는 마커 헤더 (서버로는 안 나감)
+INLINE_LIMIT = 1024                 # prefix+suffix Base64 합계가 이 이하면 헤더에 인라인, 초과하면 캐시 ID
+CACHE_MAX = 1000                    # 캐시 최대 건수 (LRU)
+
+BINARY_RATIO = 0.05                 # 제어문자 비율이 이 이상이면 바이너리로 판정
+BINARY_SAMPLE = 4096                # 판정에 쓰는 앞부분 바이트 수
+
+WARN_MISSING_MARKER = True          # 디코딩했던 엔드포인트로 마커 없는 평문이 나가면 경고
+KNOWN_ENDPOINTS_MAX = 2000
+
+# ============================================================
+# 솔루션별 확장 포인트
+# ============================================================
+def adjust_prefix(prefix, compressed, plain, fmt, is_request):
+    """
+    prefix 안에 '압축 데이터 길이'나 '원본 길이' 필드가 있는 솔루션이라면
+    재압축 후 길이가 달라지므로 여기서 해당 필드를 갱신해서 반환하면 된다.
+
+    예) prefix 마지막 4바이트가 big-endian 압축 길이인 경우:
+        from java.nio import ByteBuffer
+        p = Arrays.copyOf(prefix, len(prefix))
+        ByteBuffer.wrap(p).putInt(len(p) - 4, len(compressed))
+        return p
+    """
+    return prefix
+
+# ============================================================
+# 바이트 유틸 (Java byte[] 기준)
+# ============================================================
+EMPTY = jarray.zeros(0, 'b')
+
+
+def concat(*parts):
+    bos = ByteArrayOutputStream()
+    for p in parts:
+        if p is not None and len(p) > 0:
+            bos.write(p, 0, len(p))
+    return bos.toByteArray()
+
+
+def u8(data, i):
+    return data[i] & 0xFF
+
+
+def crc_hex(s):
+    c = CRC32()
+    c.update(JString(s).getBytes("UTF-8"))
+    return "%08x" % c.getValue()
+
+
+def is_binary(data):
+    """NUL 이 있거나, 출력 불가 제어문자(탭/개행 제외) 비율이 BINARY_RATIO 이상이면 바이너리.
+    0x80 이상 바이트는 UTF-8 / EUC-KR / CP949 한글일 수 있으므로 텍스트로 취급."""
+    if data is None:
+        return False
+    n = min(len(data), BINARY_SAMPLE)
+    if n == 0:
+        return False
+    ctrl = 0
+    for i in range(n):
+        b = data[i] & 0xFF
+        if b == 0:
+            return True
+        if (b < 0x20 and b not in (0x09, 0x0A, 0x0D)) or b == 0x7F:
+            ctrl += 1
+    return float(ctrl) / n >= BINARY_RATIO
+
+
+class Decoded(object):
+    __slots__ = ("prefix", "plain", "suffix", "fmt", "level", "offset", "clen", "binary")
+
+    def __init__(self, prefix, plain, suffix, fmt, level, offset, clen):
+        self.prefix = prefix
+        self.plain = plain
+        self.suffix = suffix
+        self.fmt = fmt          # "zlib" | "gzip"
+        self.level = level      # 재압축 레벨 (zlib FLEVEL 기반)
+        self.offset = offset    # 바디 내 스트림 시작 위치
+        self.clen = clen        # 원본 압축 스트림 길이
+        self.binary = is_binary(plain)
+
+
+# zlib FLG 상위 2비트(FLEVEL) -> Deflater 레벨 (헤더 바이트가 원본과 같게 나오도록)
+FLEVEL_TO_LEVEL = {0: 1, 1: 5, 2: 6, 3: 9}
+
+
+def _inflate(data, off, nowrap):
+    """off 부터 inflate. (plain, consumed) 또는 None"""
+    inf = Inflater(nowrap)
+    try:
+        avail = len(data) - off
+        inf.setInput(data, off, avail)
+        bos = ByteArrayOutputStream()
+        buf = jarray.zeros(65536, 'b')
+        total = 0
+        while not inf.finished():
+            n = inf.inflate(buf)
+            if n == 0:
+                if inf.needsInput() or inf.needsDictionary():
+                    return None     # 잘린 스트림 / 사전 필요 -> 실패
+            else:
+                bos.write(buf, 0, n)
+                total += n
+                if total > MAX_DECODED:
+                    return None
+        consumed = avail - inf.getRemaining()
+        return bos.toByteArray(), consumed
+    except Exception:
+        return None
+    finally:
+        inf.end()
+
+
+def _try_zlib(data, i):
+    if i + 2 > len(data):
+        return None
+    cmf = u8(data, i)
+    flg = u8(data, i + 1)
+    if (cmf & 0x0F) != 8 or (cmf >> 4) > 7:
+        return None
+    if ((cmf << 8) | flg) % 31 != 0:
+        return None
+    if flg & 0x20:          # FDICT (프리셋 사전) 은 지원 안 함
+        return None
+    r = _inflate(data, i, False)   # zlib 모드: Adler-32 검증 포함
+    if r is None:
+        return None
+    plain, consumed = r
+    if consumed < MIN_STREAM_LEN:
+        return None
+    return plain, consumed, "zlib", FLEVEL_TO_LEVEL[flg >> 6]
+
+
+def _try_gzip(data, i):
+    n = len(data)
+    if i + 18 > n or u8(data, i) != 0x1F or u8(data, i + 1) != 0x8B or u8(data, i + 2) != 0x08:
+        return None
+    flg = u8(data, i + 3)
+    if flg & 0xE0:
+        return None
+    pos = i + 10
+    try:
+        if flg & 0x04:      # FEXTRA
+            xlen = u8(data, pos) | (u8(data, pos + 1) << 8)
+            pos += 2 + xlen
+        if flg & 0x08:      # FNAME
+            while u8(data, pos) != 0:
+                pos += 1
+            pos += 1
+        if flg & 0x10:      # FCOMMENT
+            while u8(data, pos) != 0:
+                pos += 1
+            pos += 1
+        if flg & 0x02:      # FHCRC
+            pos += 2
+    except Exception:
+        return None
+    if pos >= n:
+        return None
+    r = _inflate(data, pos, True)
+    if r is None:
+        return None
+    plain, consumed = r
+    end = pos + consumed
+    if end + 8 > n:
+        return None
+    crc = (u8(data, end) | (u8(data, end + 1) << 8) |
+           (u8(data, end + 2) << 16) | (u8(data, end + 3) << 24))
+    c = CRC32()
+    c.update(plain)
+    if c.getValue() != crc:
+        return None
+    return plain, (end + 8) - i, "gzip", 6
+
+
+def decode_body(body):
+    """바디에서 첫 번째 유효 압축 스트림을 찾아 Decoded 반환, 없으면 None"""
+    if body is None or len(body) < MIN_STREAM_LEN:
+        return None
+    end = min(len(body), SCAN_LIMIT)
+    for i in range(end):
+        b = body[i] & 0xFF
+        r = None
+        if (b & 0x0F) == 8:
+            r = _try_zlib(body, i)
+        elif b == 0x1F and ALLOW_GZIP:
+            r = _try_gzip(body, i)
+        if r is not None:
+            plain, clen, fmt, level = r
+            prefix = Arrays.copyOfRange(body, 0, i)
+            suffix = Arrays.copyOfRange(body, i + clen, len(body))
+            return Decoded(prefix, plain, suffix, fmt, level, i, clen)
+    return None
+
+
+def compress(plain, fmt, level):
+    if plain is None:
+        plain = EMPTY
+    if fmt == "gzip":
+        bos = ByteArrayOutputStream()
+        g = GZIPOutputStream(bos)
+        g.write(plain, 0, len(plain))
+        g.close()
+        return bos.toByteArray()
+    d = Deflater(level, False)
+    try:
+        d.setInput(plain)
+        d.finish()
+        bos = ByteArrayOutputStream()
+        buf = jarray.zeros(65536, 'b')
+        while not d.finished():
+            k = d.deflate(buf)
+            bos.write(buf, 0, k)
+        return bos.toByteArray()
+    finally:
+        d.end()
+
+
+def rebuild_body(prefix, plain, suffix, fmt, level, is_request):
+    comp = compress(plain, fmt, level)
+    prefix = adjust_prefix(prefix, comp, plain, fmt, is_request)
+    return concat(prefix, comp, suffix)
+
+
+# ============================================================
+# 헤더 유틸
+# ============================================================
+def header_index(headers, name):
+    p = name.lower() + ":"
+    for idx, h in enumerate(headers):
+        if h.lower().startswith(p):
+            return idx
+    return -1
+
+
+def header_value(headers, name):
+    idx = header_index(headers, name)
+    if idx < 0:
+        return None
+    return headers[idx].split(":", 1)[1].strip()
+
+
+def pop_content_encoding(headers):
+    """gzip/deflate 계열 Content-Encoding 이 있으면 제거하고 값을 반환"""
+    idx = header_index(headers, "Content-Encoding")
+    if idx < 0:
+        return ""
+    val = headers[idx].split(":", 1)[1].strip()
+    if val.lower() in ("gzip", "x-gzip", "deflate"):
+        del headers[idx]
+        return val
+    return ""
+
+
+class LRUCache(object):
+    def __init__(self, maxlen):
+        self._d = OrderedDict()
+        self._max = maxlen
+        self._lock = threading.Lock()
+
+    def put(self, key, val):
+        with self._lock:
+            if key in self._d:
+                del self._d[key]
+            self._d[key] = val
+            while len(self._d) > self._max:
+                self._d.popitem(last=False)
+
+    def get(self, key):
+        with self._lock:
+            if key not in self._d:
+                return None
+            val = self._d.pop(key)
+            self._d[key] = val      # 최근 사용으로 갱신
+            return val
+
+    def __contains__(self, key):
+        with self._lock:
+            return key in self._d
+
+
+class MarkerError(Exception):
+    pass
+
+
+# ============================================================
+# Burp 익스텐션
+# ============================================================
+class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorTabFactory):
+
+    def registerExtenderCallbacks(self, callbacks):
+        self._cb = callbacks
+        self._h = callbacks.getHelpers()
+        self._cache = LRUCache(CACHE_MAX)           # id -> (prefix, suffix)
+        self._endpoints = LRUCache(KNOWN_ENDPOINTS_MAX)   # "host/path" -> True
+        self._warned = LRUCache(KNOWN_ENDPOINTS_MAX)
+        callbacks.setExtensionName(EXT_NAME)
+        callbacks.registerHttpListener(self)
+        callbacks.registerProxyListener(self)
+        callbacks.registerMessageEditorTabFactory(self)
+        self.log("loaded. auto-proxy-req=%s, tool-resp=%s, scope-only=%s, scan=%d, inline<=%d"
+                 % (AUTO_DECODE_PROXY_REQUESTS, DECODE_RESPONSES_IN_TOOLS, IN_SCOPE_ONLY,
+                    SCAN_LIMIT, INLINE_LIMIT))
+
+    # ---------- 공통 ----------
+    def log(self, s):
+        self._cb.printOutput("[%s] %s" % (EXT_NAME, s))
+
+    def warn(self, s):
+        self._cb.printError("[%s] WARN %s" % (EXT_NAME, s))
+        self.log("WARN " + s)
+
+    def dbg(self, s):
+        if VERBOSE:
+            self.log(s)
+
+    def analyze(self, msg, is_request):
+        info = self._h.analyzeRequest(msg) if is_request else self._h.analyzeResponse(msg)
+        return list(info.getHeaders()), info.getBodyOffset()
+
+    def find_marker(self, headers):
+        return header_index(headers, MARKER)
+
+    # ---------- 마커 생성/파싱 ----------
+    def make_marker(self, d, ce):
+        b64 = lambda x: self._h.base64Encode(x) if len(x) > 0 else ""
+        pre, suf = b64(d.prefix), b64(d.suffix)
+        fields = [("v", "2"), ("fmt", d.fmt), ("lvl", str(d.level))]
+        if ce:
+            fields.append(("ce", ce))
+        if len(pre) + len(suf) <= INLINE_LIMIT:
+            fields += [("pre", pre), ("suf", suf)]
+        else:
+            cid = UUID.randomUUID().toString().replace("-", "")[:16]
+            self._cache.put(cid, (d.prefix, d.suffix))
+            fields.append(("id", cid))
+        body = "; ".join("%s=%s" % kv for kv in fields)
+        return "%s: %s; crc=%s" % (MARKER, body, crc_hex(body))
+
+    def parse_marker(self, header):
+        """(fmt, lvl, prefix, suffix, ce) 반환. 문제 있으면 MarkerError"""
+        val = header.split(":", 1)[1].strip()
+        if "; crc=" in val:
+            body, crc = val.rsplit("; crc=", 1)
+            if crc_hex(body) != crc.strip():
+                raise MarkerError(u"checksum mismatch (헤더 값이 변조/손상됨)")
+        else:
+            body = val      # v1(구버전) 마커 호환
+        kv = {}
+        for part in body.split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                kv[k.strip()] = v.strip()
+        fmt = kv.get("fmt", "zlib")
+        if fmt not in ("zlib", "gzip"):
+            raise MarkerError("unknown fmt=%s" % fmt)
+        try:
+            lvl = int(kv.get("lvl", "6"))
+        except ValueError:
+            raise MarkerError("bad lvl")
+        if "id" in kv:
+            v = self._cache.get(kv["id"])
+            if v is None:
+                raise MarkerError(u"cache miss id=%s (Burp 재시작 또는 캐시 만료)" % kv["id"])
+            pre, suf = v
+        else:
+            b64d = lambda x: self._h.base64Decode(x) if x else EMPTY
+            pre, suf = b64d(kv.get("pre", "")), b64d(kv.get("suf", ""))
+        return fmt, lvl, pre, suf, kv.get("ce", "")
+
+    # ---------- 엔드포인트 기억 (마커 유실 경고용) ----------
+    def endpoint_key(self, mi):
+        try:
+            u = self._h.analyzeRequest(mi).getUrl()
+            return "%s://%s:%d%s" % (u.getProtocol(), u.getHost(), u.getPort(), u.getPath())
+        except Exception:
+            return None
+
+    def in_scope(self, mi):
+        if not IN_SCOPE_ONLY:
+            return True
+        try:
+            return self._cb.isInScope(self._h.analyzeRequest(mi).getUrl())
+        except Exception:
+            return False
+
+    # ---------- Proxy: 요청을 평문으로 ----------
+    def processProxyMessage(self, messageIsRequest, message):
+        if not (messageIsRequest and AUTO_DECODE_PROXY_REQUESTS):
+            return
+        try:
+            mi = message.getMessageInfo()
+            if not self.in_scope(mi):
+                return
+            req = mi.getRequest()
+            headers, off = self.analyze(req, True)
+            if self.find_marker(headers) >= 0:
+                return
+            d = decode_body(Arrays.copyOfRange(req, off, len(req)))
+            if d is None:
+                return
+            if d.binary and not AUTO_DECODE_BINARY:
+                self.dbg("binary plaintext, proxy auto-decode skipped")
+                return
+            ce = pop_content_encoding(headers)
+            headers.append(self.make_marker(d, ce))
+            mi.setRequest(self._h.buildHttpMessage(headers, d.plain))   # Content-Length 자동 재계산
+            key = self.endpoint_key(mi)
+            if key:
+                self._endpoints.put(key, True)
+            self.dbg("proxy req decoded (%s, off=%d, %d -> %d bytes, ce=%s, binary=%s)"
+                     % (d.fmt, d.offset, d.clen, len(d.plain), ce or "-", d.binary))
+        except Exception as e:
+            self.warn(u"proxy decode error (원본 유지): %s" % e)
+
+    # ---------- 모든 툴: 나갈 때 재압축 / 응답 디코딩 ----------
+    def processHttpMessage(self, toolFlag, messageIsRequest, messageInfo):
+        try:
+            if messageIsRequest:
+                self._reencode_request(toolFlag, messageInfo)
+            elif DECODE_RESPONSES_IN_TOOLS and toolFlag != self._cb.TOOL_PROXY:
+                self._decode_response(messageInfo)
+        except Exception as e:
+            self.warn(u"http listener error (원본 유지): %s" % e)
+
+    def _reencode_request(self, toolFlag, mi):
+        req = mi.getRequest()
+        headers, off = self.analyze(req, True)
+        idx = self.find_marker(headers)
+        if idx < 0:
+            self._check_missing_marker(toolFlag, mi, req, off)
+            return
+        marker = headers[idx]
+        del headers[idx]            # 어떤 경우든 마커는 서버로 보내지 않음
+        try:
+            fmt, lvl, pre, suf, ce = self.parse_marker(marker)
+        except Exception as e:
+            self.warn(u"marker invalid -> 재압축 안 함, 평문 그대로 전송: %s (%s)"
+                      % (e, self.endpoint_key(mi)))
+            mi.setRequest(self._h.buildHttpMessage(headers, Arrays.copyOfRange(req, off, len(req))))
+            return
+        plain = Arrays.copyOfRange(req, off, len(req))
+        body = rebuild_body(pre, plain, suf, fmt, lvl, True)
+        if ce and header_index(headers, "Content-Encoding") < 0:
+            headers.append("Content-Encoding: %s" % ce)
+        mi.setRequest(self._h.buildHttpMessage(headers, body))
+        self.dbg("request re-encoded (%s, %d -> %d bytes, ce=%s)" % (fmt, len(plain), len(body), ce or "-"))
+
+    def _check_missing_marker(self, toolFlag, mi, req, off):
+        """디코딩했던 엔드포인트로 마커 없는 평문 요청이 나가면 경고 (요청은 그대로 전송)"""
+        if not WARN_MISSING_MARKER or toolFlag == self._cb.TOOL_PROXY:
+            return
+        key = self.endpoint_key(mi)
+        if not key or key not in self._endpoints:
+            return
+        if decode_body(Arrays.copyOfRange(req, off, len(req))) is not None:
+            return      # 이미 압축된 바디 -> 정상
+        wkey = "%s|%d" % (key, toolFlag)
+        if wkey in self._warned:
+            return
+        self._warned.put(wkey, True)
+        self.warn(u"%s 헤더 없이 평문 바디가 전송됨: %s (tool=%s). "
+                  u"마커를 지웠다면 서버는 압축되지 않은 바디를 받습니다."
+                  % (MARKER, key, self._cb.getToolName(toolFlag)))
+
+    def _decode_response(self, mi):
+        resp = mi.getResponse()
+        if resp is None or not self.in_scope(mi):
+            return
+        headers, off = self.analyze(resp, False)
+        if self.find_marker(headers) >= 0:
+            return
+        d = decode_body(Arrays.copyOfRange(resp, off, len(resp)))
+        if d is None:
+            return
+        ce = pop_content_encoding(headers)
+        headers.append(self.make_marker(d, ce))
+        mi.setResponse(self._h.buildHttpMessage(headers, d.plain))
+        self.dbg("response decoded (%s, off=%d, ce=%s)" % (d.fmt, d.offset, ce or "-"))
+
+    # ---------- 에디터 탭 ----------
+    def createNewInstance(self, controller, editable):
+        return ZlibTab(self, controller, editable)
+
+
+class ZlibTab(IMessageEditorTab):
+
+    def __init__(self, ext, controller, editable):
+        self._ext = ext
+        self._editable = editable
+        self._txt = ext._cb.createTextEditor()
+        self._txt.setEditable(editable)
+        self._banner = JLabel("")
+        self._banner.setOpaque(True)
+        self._banner.setBackground(Color(255, 236, 179))
+        self._banner.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8))
+        self._banner.setVisible(False)
+        self._panel = JPanel(BorderLayout())
+        self._panel.add(self._banner, BorderLayout.NORTH)
+        self._panel.add(self._txt.getComponent(), BorderLayout.CENTER)
+        self._msg = None
+        self._isReq = True
+        self._dec = None
+        self._cacheKey = None
+        self._cacheVal = None
+
+    def _decode(self, content, isRequest):
+        if self._cacheKey is content:
+            return self._cacheVal
+        headers, off = self._ext.analyze(content, isRequest)
+        val = None
+        if self._ext.find_marker(headers) < 0:     # 이미 평문화된 메시지는 제외
+            val = decode_body(Arrays.copyOfRange(content, off, len(content)))
+        self._cacheKey, self._cacheVal = content, val
+        return val
+
+    def getTabCaption(self):
+        return "Zlib Decoded"
+
+    def getUiComponent(self):
+        return self._panel
+
+    def isEnabled(self, content, isRequest):
+        if content is None:
+            return False
+        try:
+            return self._decode(content, isRequest) is not None
+        except Exception:
+            return False
+
+    def setMessage(self, content, isRequest):
+        self._msg, self._isReq = content, isRequest
+        self._banner.setVisible(False)
+        if content is None:
+            self._dec = None
+            self._txt.setText(None)
+            self._txt.setEditable(False)
+            return
+        d = self._dec = self._decode(content, isRequest)
+        self._txt.setText(d.plain if d else EMPTY)
+        info = ""
+        if d:
+            info = "%s | offset %d | %d -> %d bytes" % (d.fmt, d.offset, d.clen, len(d.plain))
+        if d and d.binary:
+            self._txt.setEditable(False)
+            self._banner.setText(u"바이너리 평문 감지 (%s) — 텍스트 편집 시 바이트가 깨질 수 있어 읽기 전용입니다." % info)
+            self._banner.setVisible(True)
+        else:
+            self._txt.setEditable(self._editable)
+            if d:
+                self._banner.setText(info)
+                self._banner.setVisible(True)
+
+    def getMessage(self):
+        if self._msg is None or self._dec is None or not self._txt.isTextModified():
+            return self._msg
+        d = self._dec
+        newplain = self._txt.getText()
+        if Arrays.equals(newplain, d.plain):    # 문자셋 왕복으로 바뀐 게 없으면 원본 그대로
+            return self._msg
+        headers, off = self._ext.analyze(self._msg, self._isReq)
+        body = rebuild_body(d.prefix, newplain, d.suffix, d.fmt, d.level, self._isReq)
+        return self._ext._h.buildHttpMessage(headers, body)
+
+    def isModified(self):
+        return self._txt.isTextModified()
+
+    def getSelectedData(self):
+        return self._txt.getSelectedText()
