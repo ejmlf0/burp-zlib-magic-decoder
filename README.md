@@ -42,6 +42,7 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 | prefix/suffix 보존 | 압축 스트림 앞뒤의 비압축 데이터를 그대로 보관했다가 재압축 시 다시 붙임 |
 | 재압축 레벨 | 원본 zlib 헤더의 FLEVEL과 윈도우 크기에 맞춰 재압축 (`78 9C`, `48 89` 같은 헤더 바이트 유지) |
 | 원본 유지 | 평문을 수정하지 않은 요청은 재압축하지 않고 원본 압축 바이트를 그대로 전송 |
+| 길이 필드 갱신 | 평문을 수정하면 prefix 안의 길이 필드를 새 길이로 자동 갱신 |
 | 파일 보호 | PNG / PDF 파일 안의 압축 스트림은 풀지 않음 (업로드·응답 파일 손상 방지) |
 | 메시지 에디터 탭 | `Zlib Decoded` 탭에서 평문 보기/편집. 요청 탭에서 수정하면 자동 재압축 |
 | Proxy 자동 디코딩 | Proxy 요청을 평문으로 바꿔 히스토리/인터셉트에 남김. 서버로는 재압축해서 전송 |
@@ -142,6 +143,7 @@ X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; orig=<id>; id=9f0c2e7d4b1a6c83; crc=5e6f7a
 | 필드 | 의미 |
 |---|---|
 | `fmt` / `lvl` | 원본 압축 포맷과 재압축 레벨 |
+| `clen` / `plen` | 원본 압축 길이와 평문 길이. prefix의 길이 필드를 찾는 데 사용. prefix가 있을 때만 기록 |
 | `win` | zlib 윈도우 크기(CINFO). 32KB보다 작을 때만 기록 |
 | `orig` | 원본 압축 스트림의 내부 캐시 키. 평문이 그대로면 이 원본을 전송 |
 | `ce` | 디코딩하면서 제거한 `Content-Encoding` 값. 재압축할 때 다시 붙임 |
@@ -199,27 +201,46 @@ python examples/zlib_test_server.py
 | `CACHE_MAX` | `1000` | prefix/suffix 캐시 최대 건수 (LRU) |
 | `ORIG_CACHE_BYTES` | `64MB` | 원본 압축 스트림 캐시의 최대 합계 크기 (LRU) |
 | `AUTO_DECODE_BINARY` | `True` | 평문이 바이너리여도 Proxy 자동 디코딩할지. `False`면 탭에서만 확인 |
+| `AUTO_LENGTH_FIELDS` | `True` | 평문을 수정하면 prefix 안의 길이 필드를 자동 갱신 |
 | `BINARY_RATIO` | `0.05` | 바이너리 판정 기준 (제어문자 비율) |
 | `WARN_MISSING_MARKER` | `True` | 마커 없이 평문이 나갈 때 경고 |
 
 ---
 
-## 솔루션별 확장: `adjust_prefix()`
+## 길이 필드 자동 갱신
 
-일부 솔루션은 prefix 안에 **압축 데이터 길이**나 **원본 길이** 필드를 넣습니다. 재압축하면 길이가 달라지므로, 이런 경우 서버가 요청을 거부하거나 파싱 오류를 냅니다.
+일부 솔루션은 prefix 안에 **압축 데이터 길이**나 **원본 길이** 필드를 넣습니다. 평문을 수정하면 길이가 달라지므로, 이 필드를 그대로 두면 서버가 요청을 거부하거나 파싱 오류를 냅니다.
 
-이때는 `adjust_prefix()`에서 해당 필드를 갱신하면 됩니다.
+`AUTO_LENGTH_FIELDS = True`(기본값)이면 원본 요청의 길이와 값이 일치하는 필드를 찾아 새 길이로 바꿉니다. 수정하지 않은 요청은 건드리지 않습니다.
+
+| 항목 | 찾는 범위 |
+|---|---|
+| 4바이트 정수 (big/little-endian) | prefix 전체 |
+| 2바이트 정수 (big/little-endian) | 압축 스트림 바로 앞 |
+| 길이의 종류 | 압축 길이, suffix 포함 길이, 필드 뒤 전체 길이, 바디 전체 길이, 평문 길이 |
+
+Proxy 요청과 Repeater / Intruder 전송에서 갱신하면 Output 탭에 로그가 남습니다. `Zlib Decoded` 탭에서 직접 수정한 경우에는 필드는 갱신되지만 로그는 남지 않습니다.
+
+```
+[Zlib Magic Decoder] 길이 필드 갱신: 301 -> 56 (offset 2, 4바이트 big-endian, 압축 길이)
+```
+
+길이와 우연히 같은 값이 들어 있는 다른 필드도 바뀔 수 있습니다. 로그의 offset이 길이 필드가 아니라면 `AUTO_LENGTH_FIELDS = False`로 끄세요. 어느 길이인지 정할 수 없는 필드는 바꾸지 않고 로그만 남깁니다.
+
+### 직접 처리하기: `adjust_prefix()`
+
+체크섬이나 문자열로 된 길이처럼 자동으로 찾지 못하는 필드는 `adjust_prefix()`에서 갱신합니다. 자동 갱신이 끝난 prefix가 들어오고, 반환한 값이 그대로 전송됩니다.
 
 ```python
 def adjust_prefix(prefix, compressed, plain, fmt, is_request):
-    # 예: prefix 마지막 4바이트가 big-endian 압축 길이인 경우
+    # 예: prefix 첫 4바이트가 압축 데이터의 CRC32(big-endian)인 경우
     from java.nio import ByteBuffer
+    c = CRC32()
+    c.update(compressed)
     p = Arrays.copyOf(prefix, len(prefix))
-    ByteBuffer.wrap(p).putInt(len(p) - 4, len(compressed))
+    ByteBuffer.wrap(p).put(0, ByteBuffer.allocate(8).putLong(c.getValue()).array(), 4, 4)
     return p
 ```
-
-길이 필드 위치는 원본 요청 2~3개를 놓고 `prefix` 바이트를 압축 길이(`clen`)와 비교해 보면 대부분 금방 찾을 수 있습니다.
 
 ---
 
@@ -276,7 +297,7 @@ Repeater에서 **같은 탭으로 두 번 이상 전송할 때** 생기는 문�
 |---|---|
 | `Zlib Decoded` 탭이 안 보임 | prefix가 `SCAN_LIMIT`보다 긴지, 프리셋 사전(FDICT) / raw deflate인지, PNG/PDF 파일 안의 스트림인지 |
 | 자동 디코딩이 안 됨 | Target Scope 등록 여부, `IN_SCOPE_ONLY` 값 |
-| 재전송 시 서버 오류 | prefix 내 길이 필드 → `adjust_prefix()` 구현. `X-Zlib-Decoder` 헤더를 지우지 않았는지 |
+| 재전송 시 서버 오류 | Output 탭의 `길이 필드 갱신` 로그 확인. 자동으로 찾지 못하는 필드는 `adjust_prefix()` 구현. `X-Zlib-Decoder` 헤더를 지우지 않았는지 |
 | 같은 요청이 두 번 처리됨 | 비슷한 기능의 다른 익스텐션(Pentagrid zlib-body 등)이 동시에 켜져 있는지 |
 | 탭이 편집되지 않음 | 평문이 바이너리로 판정된 경우. 배너 문구 확인. 꼭 수정해야 하면 Hex 편집 후 직접 재압축 |
 | 두 번째 전송부터 실패하거나 한글이 깨짐 | [한글 깨짐·압축 손상](#burp-repeater-주의-사항-한글-깨짐압축-손상) 참고 |
@@ -317,6 +338,16 @@ Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐�
 - 어두운 테마에서 탭 위쪽 배너 글자가 잘 보이지 않던 문제: 글자색을 고정해 읽을 수 있습니다.
 - 손상된 압축 바디를 평문으로 안내하던 경고: Burp가 손상시킨 압축 요청을 반복 전송했을 때 바이너리 바디 경고가 한 번만 나옵니다.
 - 수정 후에도 zlib·gzip 디코딩, 재압축 전송, 탭에서 값 수정이 정상 동작했습니다.
+
+---
+
+## 테스트
+
+`tests/test_decoder.py`는 Burp 없이 Jython만으로 디코딩, 재압축, 마커, 길이 필드 갱신, 탭 편집 로직을 확인합니다. GitHub에서는 PR과 main push마다 자동으로 실행됩니다.
+
+```
+java -jar jython-standalone-2.7.4.jar tests/test_decoder.py
+```
 
 ---
 

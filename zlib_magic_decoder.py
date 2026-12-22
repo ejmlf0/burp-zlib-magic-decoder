@@ -26,6 +26,7 @@ Zlib Magic Decoder (Burp Suite / Jython 2.7)
     - prefix/suffix 가 INLINE_LIMIT 이하이면 헤더에 인라인(Burp 재시작·저장 탭에도 안전)
     - 초과하면 내부 LRU 캐시 ID 만 기록 (헤더 크기 고정)
     - ce : 디코딩하면서 제거한 Content-Encoding 값 (재압축 시 복원)
+    - clen/plen: 원본 압축/평문 길이. prefix 안의 길이 필드를 찾는 데 사용 (prefix 가 있을 때만)
     - win: zlib 윈도우 크기(CINFO). 32KB(7) 보다 작을 때만 기록
     - orig: 원본 압축 스트림의 캐시 ID. 평문이 그대로면 재압축하지 않고 원본을 전송
     - crc: 위 필드들의 CRC32. 없거나 깨지면 재압축하지 않고 경고만 남김
@@ -67,6 +68,8 @@ INLINE_LIMIT = 1024                 # prefix+suffix Base64 합계가 이 이하�
 CACHE_MAX = 1000                    # 캐시 최대 건수 (LRU)
 ORIG_CACHE_BYTES = 64 * 1024 * 1024 # 원본 압축 스트림 캐시의 최대 합계 크기 (LRU)
 
+AUTO_LENGTH_FIELDS = True           # 평문을 수정하면 prefix 안의 길이 필드를 새 길이로 자동 갱신
+
 BINARY_RATIO = 0.05                 # 제어문자 비율이 이 이상이면 바이너리로 판정
 BINARY_SAMPLE = 4096                # 판정에 쓰는 앞부분 바이트 수
 
@@ -78,8 +81,8 @@ KNOWN_ENDPOINTS_MAX = 2000
 # ============================================================
 def adjust_prefix(prefix, compressed, plain, fmt, is_request):
     """
-    prefix 안에 '압축 데이터 길이'나 '원본 길이' 필드가 있는 솔루션이라면
-    재압축 후 길이가 달라지므로 여기서 해당 필드를 갱신해서 반환하면 된다.
+    AUTO_LENGTH_FIELDS 가 찾지 못하는 필드(체크섬, 특수한 길이 형식 등)를 직접 갱신하는 곳.
+    자동 갱신이 끝난 prefix 가 들어오고, 여기서 반환한 값이 최종으로 전송된다.
 
     예) prefix 마지막 4바이트가 big-endian 압축 길이인 경우:
         from java.nio import ByteBuffer
@@ -339,8 +342,102 @@ def compress(plain, fmt, level, win=7):
     return _deflate(plain, level, win)
 
 
-def rebuild_body(prefix, plain, suffix, fmt, level, is_request, win=7):
+def find_length_fields(prefix, clen, plen, slen):
+    """prefix 에서 길이 필드로 보이는 곳을 찾는다. (fields, unclear) 반환.
+
+    fields 는 (pos, size, big_endian, kind) 목록이고 kind 는 "c"(압축 길이) 또는 "p"(평문 길이).
+    압축 길이에는 suffix 를 포함한 길이, 필드 뒤 전체 길이, 바디 전체 길이도 포함한다.
+    재압축하면 모두 같은 만큼 변하므로 구분할 필요가 없다.
+
+    우연히 일치하는 경우를 줄이려고 4바이트 필드는 prefix 전체에서, 2바이트 필드는 압축 스트림
+    바로 앞에서만 찾는다. 어느 쪽인지 정할 수 없는 위치는 unclear 에 넣고 건드리지 않는다."""
+    n = len(prefix)
+    total = n + clen + slen
+
+    def match(pos, size):
+        out = []
+        for big in (True, False):
+            v = read_uint(prefix, pos, size, big)
+            is_c = v in (clen, clen + slen, total - pos - size, total)
+            is_p = v == plen
+            if is_c or is_p:
+                out.append((pos, size, big, "?" if is_c and is_p else ("c" if is_c else "p")))
+        return out
+
+    found = []
+    for pos in range(n - 3):
+        found += match(pos, 4)
+    if n >= 2 and not [f for f in found if f[0] + 4 > n - 2]:
+        found += match(n - 2, 2)
+
+    fields, unclear = [], []
+    while found:
+        # 서로 겹치는 후보 묶음
+        group, end = [found.pop(0)], 0
+        end = group[0][0] + group[0][1]
+        while found and found[0][0] < end:
+            f = found.pop(0)
+            group.append(f)
+            end = max(end, f[0] + f[1])
+        if len(group) > 1:
+            best = ([f for f in group if f[0] + f[1] == n] or
+                    [f for f in group if f[0] % 4 == 0])
+            if len(best) == 1:
+                group = best
+        if len(group) == 1 and group[0][3] != "?":
+            fields.append(group[0])
+        else:
+            unclear.append(group[0])
+    return fields, unclear
+
+
+def read_uint(data, pos, size, big):
+    v = 0
+    for k in range(size):
+        v = (v << 8) | u8(data, pos + k if big else pos + size - 1 - k)
+    return v
+
+
+def describe_field(f):
+    return u"offset %d, %d바이트 %s, %s" % (
+        f[0], f[1], "big-endian" if f[2] else "little-endian",
+        {"c": u"압축 길이", "p": u"평문 길이"}.get(f[3], u"압축/평문 길이 구분 불가"))
+
+
+def update_length_fields(prefix, old_clen, old_plen, slen, new_clen, new_plen, log=None):
+    """길이 필드를 새 길이로 바꾼 prefix 를 반환. log 가 있으면 바꾼 내용을 알린다."""
+    if new_clen == old_clen and new_plen == old_plen:
+        return prefix
+    fields, unclear = find_length_fields(prefix, old_clen, old_plen, slen)
+    out = Arrays.copyOf(prefix, len(prefix))
+    for f in fields:
+        pos, size, big, kind = f
+        old = read_uint(prefix, pos, size, big)
+        new = old + (new_clen - old_clen if kind == "c" else new_plen - old_plen)
+        if new == old:
+            continue
+        if new >= 1 << (8 * size):
+            if log:
+                log(u"길이 필드 갱신 안 함, 새 길이 %d 이 필드 크기를 넘음 (%s)" % (new, describe_field(f)))
+            continue
+        for k in range(size):
+            b = (new >> (8 * (size - 1 - k if big else k))) & 0xFF
+            out[pos + k] = b - 256 if b > 127 else b
+        if log:
+            log(u"길이 필드 갱신: %d -> %d (%s)" % (old, new, describe_field(f)))
+    for f in unclear:
+        if log:
+            log(u"길이 필드 갱신 안 함, 필드를 확정할 수 없음 (%s). 필요하면 adjust_prefix() 로 처리하세요."
+                % describe_field(f))
+    return out
+
+
+def rebuild_body(prefix, plain, suffix, fmt, level, is_request, win=7, old_lens=None, log=None):
+    """old_lens: 원본의 (압축 길이, 평문 길이). 있으면 prefix 의 길이 필드를 자동 갱신"""
     comp = compress(plain, fmt, level, win)
+    if AUTO_LENGTH_FIELDS and old_lens is not None and len(prefix) > 0:
+        prefix = update_length_fields(prefix, old_lens[0], old_lens[1], len(suffix),
+                                      len(comp), len(plain), log)
     prefix = adjust_prefix(prefix, comp, plain, fmt, is_request)
     return concat(prefix, comp, suffix)
 
@@ -468,6 +565,8 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
             oid = self.new_id()
             self._origs.put(oid, (d.stream, sha256(d.plain)))
             fields.append(("orig", oid))
+        if len(d.prefix) > 0:
+            fields += [("clen", str(d.clen)), ("plen", str(len(d.plain)))]
         if len(pre) + len(suf) <= INLINE_LIMIT:
             fields += [("pre", pre), ("suf", suf)]
         else:
@@ -478,7 +577,7 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         return "%s: %s; crc=%s" % (MARKER, body, crc_hex(body))
 
     def parse_marker(self, header):
-        """(fmt, lvl, win, prefix, suffix, ce, orig) 반환. 문제 있으면 MarkerError"""
+        """(fmt, lvl, win, prefix, suffix, ce, orig, old_lens) 반환. 문제 있으면 MarkerError"""
         val = header.split(":", 1)[1].strip()
         if "; crc=" not in val:
             raise MarkerError(u"checksum missing (헤더 값이 변조/손상됨)")
@@ -496,8 +595,9 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         try:
             lvl = int(kv.get("lvl", "6"))
             win = int(kv.get("win", "7"))
+            lens = (int(kv["clen"]), int(kv["plen"])) if "clen" in kv and "plen" in kv else None
         except ValueError:
-            raise MarkerError("bad lvl/win")
+            raise MarkerError("bad lvl/win/clen/plen")
         if "id" in kv:
             v = self._cache.get(kv["id"])
             if v is None:
@@ -506,7 +606,7 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         else:
             b64d = lambda x: self._h.base64Decode(x) if x else EMPTY
             pre, suf = b64d(kv.get("pre", "")), b64d(kv.get("suf", ""))
-        return fmt, lvl, win, pre, suf, kv.get("ce", ""), self._origs.get(kv.get("orig"))
+        return fmt, lvl, win, pre, suf, kv.get("ce", ""), self._origs.get(kv.get("orig")), lens
 
     # ---------- 엔드포인트 기억 (마커 유실 경고용) ----------
     def endpoint_key(self, mi):
@@ -574,11 +674,11 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         del headers[idx]            # 어떤 경우든 마커는 서버로 보내지 않음
         plain = Arrays.copyOfRange(req, off, len(req))
         try:
-            fmt, lvl, win, pre, suf, ce, orig = self.parse_marker(marker)
+            fmt, lvl, win, pre, suf, ce, orig, lens = self.parse_marker(marker)
             if orig is not None and same_bytes(sha256(plain), orig[1]):
                 body = concat(pre, orig[0], suf)    # 수정하지 않았으면 원본 바이트 그대로
             else:
-                body = rebuild_body(pre, plain, suf, fmt, lvl, True, win)
+                body = rebuild_body(pre, plain, suf, fmt, lvl, True, win, lens, self.log)
         except ERRORS as e:
             self.warn(u"marker invalid -> 재압축 안 함, 평문 그대로 전송: %s (%s)"
                       % (e, self.endpoint_key(mi)))
@@ -712,7 +812,8 @@ class ZlibTab(IMessageEditorTab):
         if same_bytes(newplain, d.plain):    # 문자셋 왕복으로 바뀐 게 없으면 원본 그대로
             return self._msg
         headers, off = self._ext.analyze(self._msg, self._isReq)
-        body = rebuild_body(d.prefix, newplain, d.suffix, d.fmt, d.level, self._isReq, d.win)
+        body = rebuild_body(d.prefix, newplain, d.suffix, d.fmt, d.level, self._isReq, d.win,
+                            (d.clen, len(d.plain)))
         return self._ext._h.buildHttpMessage(headers, body)
 
     def isModified(self):
