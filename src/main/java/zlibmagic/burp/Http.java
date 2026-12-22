@@ -13,6 +13,11 @@ final class Http {
     private Http() {
     }
 
+    /** 아직 내용이 없는 메시지인지. 새 Repeater 탭이 그렇고, 이때 headers() 를 부르면 Burp 가 예외를 던진다 */
+    static boolean isEmpty(HttpMessage m) {
+        return m == null || m.toByteArray().length() == 0;
+    }
+
     /** 첫 번째로 나온 헤더 값. 없으면 null */
     static String header(HttpMessage m, String name) {
         for (HttpHeader h : m.headers()) {

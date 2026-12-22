@@ -80,7 +80,7 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
 
     // ---------- 메시지 ----------
     private List<Segment> find(HttpMessage m) {
-        if (m == null || Http.header(m, Engine.MARKER) != null) {   // 이미 평문으로 바꾼 메시지는 제외
+        if (Http.isEmpty(m) || Http.header(m, Engine.MARKER) != null) {   // 이미 평문으로 바꾼 메시지는 제외
             return List.of();
         }
         byte[] b = m.body().getBytes();
@@ -208,7 +208,8 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
         @Override
         public void setRequestResponse(HttpRequestResponse rr) {
             message = rr == null ? null : rr.request();
-            load(message, message == null ? null : Http.endpoint(message));
+            HttpRequest r = Http.isEmpty(message) ? null : message;
+            load(r, r == null ? null : Http.endpoint(r));
         }
 
         @Override
@@ -233,7 +234,7 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
         @Override
         public void setRequestResponse(HttpRequestResponse rr) {
             message = rr == null ? null : rr.response();
-            load(message, null);
+            load(Http.isEmpty(message) ? null : message, null);
         }
 
         @Override
