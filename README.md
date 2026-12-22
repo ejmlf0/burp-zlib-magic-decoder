@@ -68,7 +68,7 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 5. **Next** → Output 탭에 아래 로그가 나오면 정상입니다.
 
 ```
-[Zlib Magic Decoder] loaded. auto-proxy-req=True, tool-resp=True, scope-only=True, scan=2048
+[Zlib Magic Decoder] loaded. auto-proxy-req=True, tool-resp=True, scope-only=True, scan=2048, inline<=1024
 ```
 
 > 설정 상수를 바꾼 뒤에는 Installed 목록에서 체크박스를 껐다 켜면(또는 Ctrl+클릭) 다시 로드됩니다.
@@ -179,6 +179,30 @@ def adjust_prefix(prefix, compressed, plain, fmt, is_request):
 | `marker invalid ... checksum mismatch` 경고 | 마커 헤더 값이 수정됨. Intruder 페이로드 위치에 마커가 포함되지 않았는지 확인 |
 | 탭이 편집되지 않음 | 평문이 바이너리로 판정된 경우. 배너 문구 확인. 꼭 수정해야 하면 Hex 편집 후 직접 재압축 |
 | 한글이 깨져 보임 | Burp **Settings → User interface → Message editor → HTTP message display** 문자셋 설정 (데이터 자체는 바이트 그대로 보존됨) |
+
+---
+
+## 동작 확인 기록
+
+### 실제 Burp Suite (2026-12-22)
+
+- 환경: Windows, Burp Suite Community 2026.12.4, Jython 2.7.4
+- 대상: 같은 PC에 띄운 로컬 테스트 서버. 도착한 바디가 압축되어 있는지, prefix/suffix와 헤더가 유지되는지 서버에서 판정했습니다.
+
+| 항목 | 결과 |
+|---|---|
+| 익스텐션 로드 | 정상, Errors 비어 있음 |
+| Proxy 요청 디코딩 (zlib + prefix/suffix, gzip + `Content-Encoding`) | HTTP history의 Edited request에 평문과 마커 헤더 표시 |
+| Proxy 요청 재압축 | 서버에 압축된 바디로 도착, 평문 동일, 마커 헤더는 전달되지 않음 |
+| Repeater에서 값 수정 후 전송 (zlib, gzip) | 수정한 평문이 재압축되어 도착, 응답은 평문으로 표시 |
+| `Zlib Decoded` 탭 | Proxy history의 압축된 원본 요청(zlib, gzip)과 응답(zlib)에서 평문 표시 |
+
+### 위 확인 이후 수정한 내용
+
+아래 두 가지는 실제 Burp가 아니라 Jython 2.7.4와 모의 Burp API로만 확인했습니다.
+
+- `Zlib Decoded` 탭에서 내용을 고쳤다가 원래대로 되돌리면 다시 압축되던 문제: 원본 요청을 그대로 유지합니다.
+- 어두운 테마에서 탭 위쪽 배너 글자가 잘 보이지 않던 문제: 글자색을 어두운 색으로 고정했습니다.
 
 ---
 
