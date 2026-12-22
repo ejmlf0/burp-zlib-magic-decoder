@@ -178,6 +178,7 @@ def adjust_prefix(prefix, compressed, plain, fmt, is_request):
 | `marker invalid ... cache miss` 경고 | Burp 재시작 또는 캐시 만료. Proxy에서 요청을 새로 받아 Repeater로 보내기. 자주 겪으면 `INLINE_LIMIT`을 늘릴 것 |
 | `marker invalid ... checksum mismatch` 경고 | 마커 헤더 값이 수정됨. Intruder 페이로드 위치에 마커가 포함되지 않았는지 확인 |
 | 탭이 편집되지 않음 | 평문이 바이너리로 판정된 경우. 배너 문구 확인. 꼭 수정해야 하면 Hex 편집 후 직접 재압축 |
+| Repeater에서 같은 평문 요청을 두 번째 보낼 때 한글이 깨짐 | Burp Community 2026.12.4의 Pretty 보기에서 확인. 이 익스텐션을 꺼도 똑같이 발생하며 원인은 확인하지 못함. 압축된 원본 요청을 `Zlib Decoded` 탭에서 수정해 보내면 유지됨 |
 | 한글이 깨져 보임 | Burp **Settings → User interface → Message editor → HTTP message display** 문자셋 설정 (데이터 자체는 바이트 그대로 보존됨) |
 
 ---
@@ -197,12 +198,11 @@ def adjust_prefix(prefix, compressed, plain, fmt, is_request):
 | Repeater에서 값 수정 후 전송 (zlib, gzip) | 수정한 평문이 재압축되어 도착, 응답은 평문으로 표시 |
 | `Zlib Decoded` 탭 | Proxy history의 압축된 원본 요청(zlib, gzip)과 응답(zlib)에서 평문 표시 |
 
-### 위 확인 이후 수정한 내용
+### 이후 수정한 내용 (2026-12-22, 같은 환경에서 확인)
 
-아래 두 가지는 실제 Burp가 아니라 Jython 2.7.4와 모의 Burp API로만 확인했습니다.
-
-- `Zlib Decoded` 탭에서 내용을 고쳤다가 원래대로 되돌리면 다시 압축되던 문제: 원본 요청을 그대로 유지합니다.
-- 어두운 테마에서 탭 위쪽 배너 글자가 잘 보이지 않던 문제: 글자색을 어두운 색으로 고정했습니다.
+- `Zlib Decoded` 탭에서 내용을 고쳤다가 원래대로 되돌리면 다시 압축되던 문제: 수정 전 버전에서 재현했고, 수정 후에는 원본 요청이 바이트 그대로 전송됩니다.
+- 어두운 테마에서 탭 위쪽 배너 글자가 잘 보이지 않던 문제: 글자색을 고정해 읽을 수 있습니다.
+- 수정 후에도 zlib·gzip 디코딩, 재압축 전송, 탭에서 값 수정이 정상 동작했습니다.
 
 ---
 
