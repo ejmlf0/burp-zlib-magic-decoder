@@ -52,7 +52,7 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 | 마커 무결성 | 마커 필드에 CRC32 체크섬. 체크섬이 없거나 값이 깨지면 재압축하지 않고 경고만 남김 (익스텐션은 계속 동작) |
 | 바이너리 평문 | NUL 또는 제어문자 비율 5% 이상이면 바이너리로 판정 → 탭을 읽기 전용으로 전환하고 경고 배너 표시 |
 | 마커 유실·손상 경고 | 디코딩했던 엔드포인트로 마커 없는 평문이나 압축이 풀리지 않는 바이너리 바디가 나가면 Output/Errors 탭에 경고 |
-| 안전장치 | 스코프 한정, 탐색 범위 제한, 압축 해제 최대 크기 제한(zip bomb 방지), 리스너 예외 시 원본 유지 |
+| 안전장치 | 스코프 한정, 탐색 범위 제한, 스트림별 압축 해제 크기와 바디별 탐색 총량 제한(zip bomb 방지), 캐시 크기 제한, 리스너 예외 시 원본 유지 |
 
 ---
 
@@ -148,7 +148,7 @@ X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; orig=<id>; id=9f0c2e7d4b1a6c83; crc=5e6f7a
 | `orig` | 원본 압축 스트림의 내부 캐시 키. 평문이 그대로면 이 원본을 전송 |
 | `ce` | 디코딩하면서 제거한 `Content-Encoding` 값. 재압축할 때 다시 붙임 |
 | `pre` / `suf` | 압축 스트림 앞뒤의 비압축 바이트(Base64). 합계가 `INLINE_LIMIT` 이하일 때만 |
-| `id` | prefix/suffix가 클 때 내부 캐시 키. **Burp를 재시작하거나 캐시(기본 1,000건)에서 밀려나면 복원할 수 없습니다.** 이 경우 경고를 남기고 평문 그대로 전송하니, 저장해 둔 Repeater 탭은 Proxy에서 새로 받아 오세요 |
+| `id` | prefix/suffix가 클 때 내부 캐시 키. **Burp를 재시작하거나 캐시(기본 1,000건, 합계 128MB)에서 밀려나면 복원할 수 없습니다.** 이 경우 경고를 남기고 평문 그대로 전송하니, 저장해 둔 Repeater 탭은 Proxy에서 새로 받아 오세요 |
 | `crc` | 위 필드들의 CRC32. Intruder 등으로 헤더 값이 바뀌거나 이 필드가 없으면 재압축하지 않고 경고 |
 
 - 마커를 지운 채 디코딩했던 엔드포인트로 평문을 보내면 Output/Errors 탭에 경고가 한 번 찍힙니다. 요청 자체는 막지 않습니다.
@@ -194,11 +194,13 @@ python examples/zlib_test_server.py
 | `SCAN_LIMIT` | `2048` | 바디 앞에서 시그니처를 찾는 최대 범위(바이트). prefix가 이보다 길면 늘릴 것 |
 | `MIN_STREAM_LEN` | `8` | 이보다 짧은 스트림은 무시 |
 | `MAX_DECODED` | `64MB` | 압축 해제 결과 최대 크기 |
+| `MAX_WASTED` | `64MB` | 가짜 후보를 풀어 보는 데 쓰는 바디별 최대 총량. 넘으면 탐색을 멈추고 경고 |
 | `ALLOW_GZIP` | `True` | gzip 스트림도 탐지 |
 | `VERBOSE` | `False` | 디코딩/재압축 로그를 Output 탭에 출력 |
 | `MARKER` | `X-Zlib-Decoder` | 마커 헤더 이름 |
 | `INLINE_LIMIT` | `1024` | prefix+suffix Base64 합계가 이 이하면 헤더 인라인, 초과하면 캐시 ID |
 | `CACHE_MAX` | `1000` | prefix/suffix 캐시 최대 건수 (LRU) |
+| `PREFIX_CACHE_BYTES` | `128MB` | prefix/suffix 캐시의 최대 합계 크기 (LRU). 요청 하나가 이보다 크면 자동 디코딩하지 않고 경고 |
 | `ORIG_CACHE_BYTES` | `64MB` | 원본 압축 스트림 캐시의 최대 합계 크기 (LRU) |
 | `AUTO_DECODE_BINARY` | `True` | 평문이 바이너리여도 Proxy 자동 디코딩할지. `False`면 탭에서만 확인 |
 | `AUTO_LENGTH_FIELDS` | `True` | 평문을 수정하면 prefix 안의 길이 필드를 자동 갱신 |
@@ -216,8 +218,11 @@ python examples/zlib_test_server.py
 | 항목 | 찾는 범위 |
 |---|---|
 | 4바이트 정수 (big/little-endian) | prefix 전체 |
-| 2바이트 정수 (big/little-endian) | 압축 스트림 바로 앞 |
-| 길이의 종류 | 압축 길이, suffix 포함 길이, 필드 뒤 전체 길이, 바디 전체 길이, 평문 길이 |
+| 2바이트 정수 (big/little-endian) | 압축 스트림 바로 앞. 대조할 요청이 있으면 prefix 전체 |
+| 3바이트 정수 (big/little-endian) | 대조할 요청이 있을 때만 prefix 전체 |
+| 길이의 종류 | 압축 길이, suffix 포함 길이, 필드 뒤 전체 길이, 필드부터 끝까지의 길이, 바디 전체 길이, 평문 길이. 압축/평문 길이는 필드 자신의 크기를 더한 값도 포함 |
+
+**다른 요청과 대조:** Proxy를 거친 원본 요청을 host/path마다 최근 8건까지 기억해 두고, prefix 크기가 같고 압축/평문 길이가 다른 요청에서도 같은 위치가 길이와 맞는지 확인합니다. 맞지 않으면 우연히 같은 값으로 보고 바꾸지 않습니다. 같은 기능을 길이가 다른 요청으로 **두 번 이상 Proxy에 통과시키면** 가장 정확합니다. 기록은 Burp를 재시작하면 사라집니다.
 
 Proxy 요청과 Repeater / Intruder 전송에서 갱신하면 Output 탭에 로그가 남습니다. `Zlib Decoded` 탭에서 직접 수정한 경우에는 필드는 갱신되지만 로그는 남지 않습니다.
 
@@ -225,7 +230,7 @@ Proxy 요청과 Repeater / Intruder 전송에서 갱신하면 Output 탭에 로�
 [Zlib Magic Decoder] 길이 필드 갱신: 301 -> 56 (offset 2, 4바이트 big-endian, 압축 길이)
 ```
 
-길이와 우연히 같은 값이 들어 있는 다른 필드도 바뀔 수 있습니다. 로그의 offset이 길이 필드가 아니라면 `AUTO_LENGTH_FIELDS = False`로 끄세요. 어느 길이인지 정할 수 없는 필드는 바꾸지 않고 로그만 남깁니다.
+대조할 요청이 아직 없을 때는 길이와 우연히 같은 값이 들어 있는 다른 필드도 바뀔 수 있습니다. 대조한 필드에는 로그 끝에 `다른 요청과 대조함`이 붙습니다. 로그의 offset이 길이 필드가 아니라면 `AUTO_LENGTH_FIELDS = False`로 끄세요. 어느 길이인지 정할 수 없는 필드는 바꾸지 않고 로그만 남깁니다.
 
 ### 직접 처리하기: `adjust_prefix()`
 
@@ -312,6 +317,8 @@ Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐�
 |---|---|
 | `marker invalid ... cache miss` 경고 | Burp 재시작 또는 캐시 만료. Proxy에서 요청을 새로 받아 Repeater로 보내기. 자주 겪으면 `INLINE_LIMIT`을 늘릴 것 |
 | `marker invalid ... checksum mismatch` / `checksum missing` 경고 | 마커 헤더 값이 수정됨. Intruder 페이로드 위치에 마커가 포함되지 않았는지 확인 |
+| `압축 스트림 탐색 중단` 경고 | 가짜 후보가 많은 바디. 정상 바디라면 `MAX_WASTED`를 늘릴 것 |
+| `PREFIX_CACHE_BYTES 보다 커서` 경고 | 압축 스트림 앞뒤 데이터가 너무 커서 자동 디코딩을 건너뜀. 필요하면 값을 늘릴 것 |
 | `헤더 없이 평문 바디가 전송됨` 경고 | 디코딩했던 엔드포인트로 마커 없는 평문이 나감. `X-Zlib-Decoder` 헤더를 지웠는지 확인. 의도한 전송이면 무시해도 됨 |
 | `압축을 풀 수 없는 바이너리 바디가 ...` | 압축 스트림이 손상된 채 전송됐을 가능성이 높음. [한글 깨짐·압축 손상](#burp-repeater-주의-사항-한글-깨짐압축-손상)의 A 확인 |
 
