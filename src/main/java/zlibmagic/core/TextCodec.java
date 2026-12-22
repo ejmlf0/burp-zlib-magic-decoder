@@ -27,7 +27,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
     private static final int MIN_TOKEN = 12;
     private static final int MIN_LINE = 60;
 
-    /** 바디 안에서 감싼 데이터로 보이는 구간. bytes 는 감싼 것을 벗긴 내용 */
+    /** 바디 안에서 감싼 데이터로 보이는 구간. bytes 는 감싼 것을 벗긴 내용. 감싼 데이터가 아니면 codec 이 null */
     record Token(int start, int end, TextCodec codec, byte[] bytes) {
     }
 
@@ -134,30 +134,93 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
     }
 
     // ---------- 찾기 ----------
-    /** 바디에서 Base64 / HEX / 퍼센트 인코딩으로 감싼 것처럼 보이는 구간을 모두 찾는다. */
-    static List<Token> tokens(byte[] body, boolean form) {
-        List<Token> out = new ArrayList<>();
-        int i = 0;
-        int noPercent = 0;      // 여기까지는 바이너리를 퍼센트 인코딩한 구간이 아님
-        while (i < body.length) {
-            if (!isB64(Bytes.u8(body, i)) && body[i] != '%' && body[i] != '\\') {
-                i++;
-                continue;
-            }
-            Token t = i < noPercent ? null : percentToken(body, i);
-            if (t != null && t.codec == null) {
-                noPercent = t.end;
-                t = null;
-            }
-            if (t == null) {
-                t = base64Token(body, i, form);
-            }
-            if (t.codec != null) {
-                out.add(t);
-            }
-            i = Math.max(t.end, i + 1);
+    /** 바디에서 Base64 / HEX / 퍼센트 인코딩으로 감싼 것처럼 보이는 구간을 앞에서부터 하나씩 찾는다. */
+    static final class Scanner {
+        private final byte[] body;
+        private final boolean form;
+        private int pos;
+        private int noPercent;      // 여기까지는 바이너리를 퍼센트 인코딩한 구간이 아님
+
+        /** @param form 폼 바디인지. 폼에서는 + / = 를 이스케이프해서 다시 감싼다 */
+        Scanner(byte[] body, boolean form) {
+            this.body = body;
+            this.form = form;
         }
-        return out;
+
+        /** 다음 구간. 없으면 null */
+        Token next() {
+            while (pos < body.length) {
+                int skip = skip();
+                if (skip > 0) {
+                    pos += skip;
+                    continue;
+                }
+                Token t = pos < noPercent ? null : percentToken(body, pos);
+                if (t != null && t.codec == null) {
+                    noPercent = t.end;
+                    t = null;
+                }
+                if (t == null) {
+                    t = base64Token(body, pos, form, true);
+                }
+                pos = Math.max(t.end, pos + 1);
+                if (t.codec != null) {
+                    return t;
+                }
+            }
+            return null;
+        }
+
+        /**
+         * 여러 줄을 이어 붙인 구간이면 첫 줄만 따로 본 구간. 아니면 null.
+         * 한 줄로 끝나는 데이터 뒤에 다른 내용이 이어진 것일 수 있어서, 첫 줄만으로 풀리면 그쪽이 맞다.
+         */
+        Token firstLine(Token t) {
+            if (t.codec.newline == 0) {
+                return null;
+            }
+            Token first = base64Token(body, t.start, form, false);
+            return first.codec == null ? null : first;
+        }
+
+        /** 구간 하나를 쓴 뒤 이어서 찾을 위치를 그 끝으로 되돌린다. */
+        void resumeAfter(Token t) {
+            pos = t.end;
+        }
+
+        /** 감싼 데이터의 일부가 아닌 글자나 이스케이프의 길이. 데이터가 시작할 수 있는 위치면 0 */
+        private int skip() {
+            int c = Bytes.u8(body, pos);
+            if (c == '%') {
+                int v = hex(body, pos + 1, 2);
+                return v < 0 ? 1 : isB64(v) || isBinary(v) ? 0 : 3;
+            }
+            if (c != '\\') {
+                return isB64(c) ? 0 : 1;
+            }
+            int[] e = escape(body, pos);
+            return e[0] >= 0 && isB64(e[0]) ? 0 : e[1];
+        }
+    }
+
+    private static boolean isBinary(int c) {
+        return c >= 0x80 || (c < 0x20 && c != '\r' && c != '\n' && c != '\t');
+    }
+
+    /** pos 의 백슬래시 이스케이프를 {나타내는 글자, 길이} 로. 글자가 / 나 유니코드 이스케이프가 아니면 -1 */
+    private static int[] escape(byte[] b, int pos) {
+        int i = pos;
+        while (i < b.length && b[i] == '\\') {     // JSON 안의 JSON 이면 백슬래시가 여러 개
+            i++;
+        }
+        if (i == b.length) {
+            return new int[]{-1, i - pos};
+        }
+        if (b[i] == '/') {
+            return new int[]{'/', i + 1 - pos};
+        }
+        int v = b[i] == 'u' ? hex(b, i + 1, 4) : -1;
+        return new int[]{v, v < 0 ? i + 1 - pos : i + 5 - pos};
     }
 
     private static boolean isB64(int c) {
@@ -206,7 +269,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
                 if (v < 0) {
                     break;
                 }
-                binary |= v >= 0x80 || (v < 0x20 && v != '\r' && v != '\n' && v != '\t');
+                binary |= isBinary(v);
                 lower |= hasLowerHex(b, i + 1, 2);
                 out.write(v);
                 i += 3;
@@ -229,7 +292,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
     }
 
     /** Base64 또는 HEX 구간. 해석할 수 없으면 codec 이 null 이고 end 까지 건너뛰면 된다. */
-    private static Token base64Token(byte[] b, int start, boolean form) {
+    private static Token base64Token(byte[] b, int start, boolean form, boolean join) {
         StringBuilder sb = new StringBuilder();
         int pads = 0;
         boolean escaped = false;
@@ -246,14 +309,10 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
             if (c == '%') {
                 c = hex(b, i + 1, 2);
                 size = 3;
-            } else if (c == '\\' && i + 1 < b.length) {
-                if (b[i + 1] == '/') {
-                    c = '/';
-                    size = 2;
-                } else if (b[i + 1] == 'u') {
-                    c = hex(b, i + 2, 4);
-                    size = 6;
-                }
+            } else if (c == '\\') {
+                int[] e = escape(b, i);
+                c = e[0];
+                size = e[1];
             }
             if (c == '=' && sb.length() > 0 && pads < 2 && (sb.length() + pads) % 4 >= 2) {
                 pads++;
@@ -261,10 +320,10 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
                 sb.append((char) c);
             } else {
                 // 줄바꿈: 모든 줄 길이가 같고 충분히 길 때만 이어진 것으로 본다
-                int[] nl = newlineAt(b, i);
+                int[] nl = join ? newlineAt(b, i) : null;
                 int len = sb.length() + pads - lineStart;
                 if (nl == null || trailing || len == 0 || (newline != 0 && nl[0] != newline)
-                        || (lineLen == 0 && len < MIN_LINE) || (lineLen != 0 && len > lineLen)) {
+                        || (lineLen == 0 && (len < MIN_LINE || len % 4 != 0)) || (lineLen != 0 && len > lineLen)) {
                     break;
                 }
                 if (pads > 0 || (lineLen != 0 && len < lineLen) || !continues(b, i + nl[1])) {
@@ -295,6 +354,11 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
             return none;
         }
         String s = sb.toString();
+        if (plain && (s.startsWith("0x") || s.startsWith("0X"))) {
+            s = s.substring(2);
+            start += 2;
+            n -= 2;
+        }
         if (plain && n % 2 == 0 && n >= 16 && s.chars().allMatch(c -> Character.digit(c, 16) >= 0)) {
             byte[] raw = new byte[n / 2];
             for (int k = 0; k < raw.length; k++) {
@@ -321,7 +385,11 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
         return new Token(start, i, codec, raw);
     }
 
+    /** 다음 줄도 데이터일 수 있는지. -- 로 시작하면 multipart 경계로 본다. */
     private static boolean continues(byte[] b, int i) {
+        if (i + 1 < b.length && b[i] == '-' && b[i + 1] == '-') {
+            return false;
+        }
         return i < b.length && (isB64(Bytes.u8(b, i)) || b[i] == '%' || b[i] == '\\');
     }
 

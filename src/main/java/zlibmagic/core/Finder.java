@@ -51,22 +51,34 @@ public final class Finder {
         boolean form = contentType != null
                 && contentType.toLowerCase(Locale.ROOT).startsWith("application/x-www-form-urlencoded");
         long left = cfg.maxDecoded();
-        for (TextCodec.Token t : TextCodec.tokens(body, form)) {
-            if (out.size() >= MAX_SEGMENTS || budget.left <= 0 || left <= 0) {
-                return;
-            }
-            List<Stream> streams = Codec.scan(t.bytes(), cfg, budget, warn);
-            if (streams.isEmpty() && cfg.rawDeflate()) {
-                Stream s = Codec.rawDeflate(t.bytes(), left, budget);
-                if (s != null && isText(s.plain())) {
-                    streams = List.of(s);
-                }
+        TextCodec.Scanner scanner = new TextCodec.Scanner(body, form);
+        TextCodec.Token t;
+        while (out.size() < MAX_SEGMENTS && budget.left > 0 && left > 0 && (t = scanner.next()) != null) {
+            TextCodec.Token first = scanner.firstLine(t);
+            List<Stream> streams = first == null ? List.of() : streams(first.bytes(), left, cfg, budget, warn);
+            if (streams.isEmpty()) {
+                streams = streams(t.bytes(), left, cfg, budget, warn);
+            } else {
+                t = first;
+                scanner.resumeAfter(first);
             }
             add(out, t.start(), t.end(), t.codec(), t.bytes(), streams);
             for (Stream s : streams) {
                 left -= s.plain().length;
             }
         }
+    }
+
+    private static List<Stream> streams(byte[] data, long maxOut, Config cfg, Codec.Budget budget,
+                                        Consumer<String> warn) {
+        List<Stream> found = Codec.scan(data, cfg, budget, warn);
+        if (found.isEmpty() && cfg.rawDeflate()) {
+            Stream s = Codec.rawDeflate(data, maxOut, budget);
+            if (s != null && isText(s.plain())) {
+                return List.of(s);
+            }
+        }
+        return found;
     }
 
     private static void add(List<Segment> out, int start, int end, TextCodec codec, byte[] inner,

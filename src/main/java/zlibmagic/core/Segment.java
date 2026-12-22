@@ -29,7 +29,17 @@ public record Segment(int index, int count, int start, int end, TextCodec codec,
 
     /** 압축 데이터 하나로 바디 전체를 설명할 수 있는지. 아니면 자동 디코딩할 때 가려지는 내용이 있다. */
     boolean coversBody(byte[] body) {
-        return count == 1 && (codec == null || (start == 0 && end == body.length));
+        return count == 1 && (codec == null || (blank(body, 0, start) && blank(body, end, body.length)));
+    }
+
+    /** 공백과 따옴표만 있는지 */
+    private static boolean blank(byte[] b, int from, int to) {
+        for (int i = from; i < to; i++) {
+            if (" \t\r\n\"'".indexOf(b[i]) < 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public String describe() {

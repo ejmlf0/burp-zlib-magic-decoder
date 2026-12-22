@@ -421,6 +421,40 @@ class EngineTest {
         }
     }
 
+    /** 감싼 데이터 바로 앞뒤에 이스케이프나 경계가 붙어 있어도 데이터만 바꾼다. */
+    @Test
+    void wrappedDataNextToEscapesAndBoundaries() {
+        for (int n = 0; n < 40; n++) {
+            String text = "{\"n\":\"" + "x1y2z3".repeat(n / 6 + 1) + "a".repeat(n) + n * 7919 + "\"}";
+            byte[] c = zlib(text);
+            String hex = java.util.HexFormat.of().formatHex(c);
+            for (String[] t : List.of(
+                    new String[]{"d=%7B%22k%22%3A%22", "%22%7D", FORM}, new String[]{"d=x%0A", "", FORM},
+                    new String[]{"{\"b\":\"\\u0022", "\\u0022\"}", null}, new String[]{"{\"b\":\"x\\n", "\"}", null},
+                    new String[]{"{\"b\":\"{\\\"c\\\":\\\"x\\\\n", "\\\"}\"}", null},
+                    new String[]{"--B\r\n\r\n", "\r\n--B--\r\n", null}, new String[]{"", "\r\nnext line", null},
+                    new String[]{"0x", "", null}, new String[]{"'\\x", "'", null})) {
+                boolean hexOnly = t[0].endsWith("x") && !t[0].contains("=");
+                for (String data : hexOnly ? List.of(hex) : List.of(b64(c), hex)) {
+                    byte[] body = b(t[0] + data + t[1]);
+                    assertEquals(List.of(text), plains(body, t[2]), t[0]);
+                    String out = new String(tab(body, t[2], 0, EDIT), StandardCharsets.UTF_8);
+                    assertTrue(out.startsWith(t[0]) && out.endsWith(t[1]), out);
+                    assertEquals(List.of(EDIT), plains(b(out), t[2]), t[0]);
+                }
+            }
+        }
+    }
+
+    @Test
+    void wholeBodyMayBeQuotedOrEndWithNewline() {
+        for (String[] t : List.of(new String[]{"\"", "\""}, new String[]{"", "\r\n"})) {
+            byte[] body = b(t[0] + b64(zlib(TEXT)) + t[1]);
+            assertArrayEquals(body, send(decode(body), TEXT));
+            assertEquals(List.of(EDIT), plains(send(decode(body), EDIT), null));
+        }
+    }
+
     @Test
     void severalWrappedValues() {
         String body = "{\"a\":\"" + b64(zlib(TEXT)) + "\",\"token\":\"QWxhZGRpbjpvcGVuIHNlc2FtZQ==\",\"b\":\""
