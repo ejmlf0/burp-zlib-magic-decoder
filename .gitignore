@@ -3,6 +3,8 @@
 *.class
 *.pyc
 __pycache__/
-# 로컬 테스트용 Jython jar
 *.jar
+!gradle/wrapper/gradle-wrapper.jar
 .DS_Store
+.gradle/
+build/

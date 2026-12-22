@@ -1,0 +1,40 @@
+plugins {
+    id 'java'
+}
+
+version = '2.0.0'
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // Burp 가 실행 시 제공하므로 JAR 에 넣지 않는다
+    compileOnly 'net.portswigger.burp.extensions:montoya-api:2026.7'
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 17
+    options.compilerArgs << '-Xlint:all'
+}
+
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+jar {
+    manifest {
+        attributes 'Implementation-Title': 'Zlib Magic Decoder', 'Implementation-Version': project.version
+    }
+}
+
+test {
+    useJUnitPlatform()
+    maxHeapSize = '1g'
+    testLogging.exceptionFormat = 'full'
+}

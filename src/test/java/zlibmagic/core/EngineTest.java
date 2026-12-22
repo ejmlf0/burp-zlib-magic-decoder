@@ -1,0 +1,554 @@
+package zlibmagic.core;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.List;
+import java.util.TreeMap;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.zip.DataFormatException;
+import java.util.zip.Deflater;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.Inflater;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class EngineTest {
+    static final String TEXT = text(40);
+    static final String EDIT = TEXT + "EDITED-0123456789 한글";
+    static final String KEY = "https://t:443/api";
+    static final String FORM = "application/x-www-form-urlencoded";
+
+    Config cfg;
+    List<String> log;
+    List<String> warn;
+    Engine engine;
+
+    @BeforeEach
+    void reset() {
+        cfg = Config.DEFAULT;
+        log = new ArrayList<>();
+        warn = new ArrayList<>();
+        engine = new Engine(() -> cfg, log::add, warn::add);
+    }
+
+    // ---------- 도우미 ----------
+    static String text(int n) {
+        StringBuilder sb = new StringBuilder("{\"이름\":\"홍길동\"");
+        for (int i = 0; i < n; i++) {
+            sb.append(",\"k").append(i).append("\":").append(i * 7919 % 1000);
+        }
+        return sb + "}";
+    }
+
+    static byte[] b(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+
+    static byte[] raw(int... v) {
+        byte[] out = new byte[v.length];
+        for (int i = 0; i < v.length; i++) {
+            out[i] = (byte) v[i];
+        }
+        return out;
+    }
+
+    static byte[] u32(long v) {
+        byte[] out = new byte[4];
+        Bytes.writeUint(out, 0, 4, true, v);
+        return out;
+    }
+
+    /** 재압축 결과와 바이트가 달라지도록 다른 전략으로 압축 */
+    static byte[] deflate(String s, boolean nowrap) {
+        Deflater d = new Deflater(6, nowrap);
+        d.setStrategy(Deflater.HUFFMAN_ONLY);
+        d.setInput(b(s));
+        d.finish();
+        byte[] buf = new byte[1 << 20];
+        int n = 0;
+        while (!d.finished()) {
+            n += d.deflate(buf, n, buf.length - n);
+        }
+        d.end();
+        return Arrays.copyOf(buf, n);
+    }
+
+    static byte[] zlib(String s) {
+        return deflate(s, false);
+    }
+
+    static byte[] gzip(String s) {
+        // FNAME 이 있는 헤더
+        byte[] head = Bytes.concat(raw(0x1F, 0x8B, 8, 8, 1, 2, 3, 4, 0, 3), b("a.json"), raw(0));
+        return Codec.compress(b(s), new Stream.Params(Format.GZIP, 9, 7, head));
+    }
+
+    static String inflate(byte[] d, boolean nowrap) {
+        Inflater inf = new Inflater(nowrap);
+        try {
+            inf.setInput(d);
+            byte[] buf = new byte[1 << 20];
+            int n = inf.inflate(buf);
+            assertTrue(inf.finished());
+            assertEquals(d.length, inf.getBytesRead());
+            return new String(buf, 0, n, StandardCharsets.UTF_8);
+        } catch (DataFormatException e) {
+            throw new AssertionError(e);
+        } finally {
+            inf.end();
+        }
+    }
+
+    static byte[] sub(byte[] d, int from, int to) {
+        return Arrays.copyOfRange(d, from, to);
+    }
+
+    static String b64(byte[] d) {
+        return Base64.getEncoder().encodeToString(d);
+    }
+
+    Engine.Decoded decode(byte[] body) {
+        return engine.decode(body, null, null, KEY, true);
+    }
+
+    byte[] send(Engine.Decoded d, String plain) {
+        assertNotNull(d, "디코딩되지 않음");
+        Engine.Encoded e = engine.encode(b(plain), d.marker(), KEY);
+        assertNull(e.error());
+        return e.body();
+    }
+
+    byte[] tab(byte[] body, String type, int index, String plain) {
+        TreeMap<Integer, byte[]> edits = new TreeMap<>();
+        edits.put(index, b(plain));
+        return engine.applyEdits(body, null, type, KEY, edits);
+    }
+
+    List<String> plains(byte[] body, String type) {
+        return engine.find(body, null, type).stream().map(s -> new String(s.plain(), StandardCharsets.UTF_8)).toList();
+    }
+
+    // ---------- 디코딩 ----------
+    @Test
+    void decodesWithPrefixAndSuffix() {
+        assertArrayEquals(b(TEXT), decode(Bytes.concat(b("HDR"), zlib(TEXT), b("TAIL"))).plain());
+    }
+
+    @Test
+    void falseZlibHeaderBeforeStream() {
+        for (String fake : List.of("x^", "hC", "8O", "(S", "HK", "XG")) {
+            assertArrayEquals(b(TEXT), decode(Bytes.concat(b("AA" + fake + "BBBB"), zlib(TEXT))).plain(), fake);
+        }
+    }
+
+    @Test
+    void leavesOtherBodiesAlone() {
+        byte[] c = zlib(TEXT);
+        for (byte[] body : List.of(new byte[0], b("x^2 + hello (S 8O"), sub(c, 0, c.length - 1), sub(c, 0, 20),
+                Bytes.concat(sub(c, 0, c.length - 4), new byte[4]))) {
+            assertNull(decode(body));
+            assertTrue(engine.find(body, null, null).isEmpty());
+        }
+    }
+
+    @Test
+    void leavesStreamsInsideFilesAlone() {
+        byte[] png = raw(0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n');
+        for (byte[] head : List.of(Bytes.concat(b("--B\r\n\r\n"), png), b("%PDF-1.4\nstream\n"))) {
+            byte[] body = Bytes.concat(head, zlib(TEXT), b("\r\n--B--"));
+            assertNull(decode(body));
+            assertTrue(engine.find(body, null, null).isEmpty());
+            byte[] json = b("{\"file\":\"" + b64(body) + "\"}");
+            assertTrue(engine.find(json, null, null).isEmpty());
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void manyFalseCandidatesStopEarly() {
+        Deflater d = new Deflater(9, true);
+        d.setInput(new byte[63 * 1024 * 1024]);
+        d.finish();
+        byte[] buf = new byte[200000];
+        byte[] bomb = Arrays.copyOf(buf, d.deflate(buf));
+        d.end();
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        for (int i = 0; i < 280; i++) {
+            int n = (279 - i) * 7;
+            body.writeBytes(raw(0x78, 1, 0, n, n >> 8, ~n, ~n >> 8));
+        }
+        body.writeBytes(bomb);
+        assertNull(decode(body.toByteArray()));
+        assertTrue(warn.get(0).contains("탐색 중단"));
+    }
+
+    @Test
+    void emptyPlaintext() {
+        Engine.Decoded d = decode(Bytes.concat(b("HDR"), zlib("")));
+        assertEquals(0, d.plain().length);
+        assertEquals("x", inflate(sub(send(d, "x"), 3, send(d, "x").length), false));
+    }
+
+    // ---------- 재압축 ----------
+    @Test
+    void unmodifiedKeepsOriginalBytes() {
+        byte[] small = Codec.compress(b(TEXT), new Stream.Params(Format.ZLIB, 6, 4, null));
+        for (byte[] body : List.of(Bytes.concat(b("HDR"), zlib(TEXT), b("TAIL")), small, gzip(TEXT),
+                Bytes.concat(u32(5), zlib(TEXT)), b(b64(zlib(TEXT))))) {
+            assertArrayEquals(body, send(decode(body), TEXT));
+        }
+    }
+
+    @Test
+    void unmodifiedAfterCacheLossIsStillValid() {
+        Engine.Decoded d = decode(Bytes.concat(b("HDR"), zlib(TEXT)));
+        engine.clear();
+        byte[] body = send(d, TEXT);
+        assertEquals(TEXT, inflate(sub(body, 3, body.length), false));
+    }
+
+    @Test
+    void editedZlib() {
+        byte[] body = send(decode(Bytes.concat(b("HDR"), zlib(TEXT), b("TAIL"))), EDIT);
+        assertArrayEquals(b("HDR"), sub(body, 0, 3));
+        assertArrayEquals(b("TAIL"), sub(body, body.length - 4, body.length));
+        assertEquals(EDIT, inflate(sub(body, 3, body.length - 4), false));
+    }
+
+    @Test
+    void editedGzipKeepsHeaderAndEncoding() throws IOException {
+        byte[] gz = gzip(TEXT);
+        Engine.Decoded d = engine.decode(gz, "gzip", null, KEY, true);
+        assertTrue(d.dropEncoding());
+        Engine.Encoded e = engine.encode(b(EDIT), d.marker(), KEY);
+        assertEquals("gzip", e.encoding());
+        assertArrayEquals(sub(gz, 0, 17), sub(e.body(), 0, 17));
+        assertArrayEquals(b(EDIT), new GZIPInputStream(new ByteArrayInputStream(e.body())).readAllBytes());
+    }
+
+    @Test
+    void gzipMembersAreOneContent() {
+        assertArrayEquals(b(TEXT + "2"), decode(Bytes.concat(gzip(TEXT), gzip("2"))).plain());
+    }
+
+    @Test
+    void windowSizeAndLevelKept() {
+        String data = "0123456789abcdefghij".repeat(5000) + TEXT;
+        int[] levels = {1, 5, 6, 9};
+        for (int win = 0; win < 8; win++) {
+            for (int i = 0; i < 4; i++) {
+                byte[] c = Codec.compress(b(data), new Stream.Params(Format.ZLIB, levels[i], win, null));
+                assertEquals((win << 4) | 8, Bytes.u8(c, 0));
+                assertEquals(i, Bytes.u8(c, 1) >> 6);
+                assertEquals(data, inflate(c, false));
+                Stream s = Codec.scan(c, cfg, new Codec.Budget(1 << 20), null).get(0);
+                assertEquals(levels[i], s.params().level());
+                assertEquals(win, s.params().win());
+            }
+        }
+    }
+
+    // ---------- 마커 ----------
+    @Test
+    void bigPrefixUsesCache() {
+        byte[] body = Bytes.concat(b("P".repeat(1500)), zlib(TEXT));
+        Engine.Decoded d = decode(body);
+        assertTrue(d.marker().contains("; id="));
+        assertArrayEquals(body, send(d, TEXT));
+        engine.clear();
+        Engine.Encoded e = engine.encode(b(TEXT), d.marker(), KEY);
+        assertTrue(e.error().contains("cache miss"));
+        assertArrayEquals(b(TEXT), e.body());
+    }
+
+    @Test
+    void prefixTooBigForCacheIsNotDecoded() {
+        cfg = cfg.withPrefixCacheBytes(10000);
+        assertNull(decode(Bytes.concat(zlib(TEXT), new byte[10001])));
+        assertEquals(1, warn.size());
+    }
+
+    @Test
+    void tamperedMarkersAreRejected() {
+        String m = decode(Bytes.concat(b("HDR"), zlib(TEXT))).marker();
+        for (String bad : List.of(m.replace("fmt=zlib", "fmt=gzip"), m.replaceAll("; crc=\\w+", ""), "junk", "",
+                new Marker().put("fmt", "zlib").put("lvl", "77").format(),
+                new Marker().put("fmt", "zlib").put("enc", "zz").format(),
+                new Marker().put("fmt", "zlib").put("enc", "b9").format(),
+                new Marker().put("fmt", "zlib").put("pre", "***").format())) {
+            Engine.Encoded e = engine.encode(b(TEXT), bad, KEY);
+            assertNotNull(e.error(), bad);
+            assertArrayEquals(b(TEXT), e.body());
+        }
+    }
+
+    @Test
+    void acceptsPythonVersionMarker() {
+        String m = new Marker().put("v", "2").put("fmt", "zlib").put("lvl", "6").put("orig", "0123456789abcdef")
+                .put("clen", "100").put("plen", "300").put("pre", Bytes.concat(b("MAGC"), u32(100)))
+                .put("suf", b("T")).format();
+        byte[] body = engine.encode(b(EDIT), m, KEY).body();
+        assertArrayEquals(Bytes.concat(b("MAGC"), u32(body.length - 9)), sub(body, 0, 8));
+        assertEquals(EDIT, inflate(sub(body, 8, body.length - 1), false));
+    }
+
+    @Test
+    void missingMarkerWarnsOnce() {
+        decode(zlib(TEXT));
+        for (int i = 0; i < 2; i++) {
+            engine.checkMissingMarker(b("plain"), null, null, KEY, "Repeater");
+        }
+        engine.checkMissingMarker(zlib(TEXT), null, null, KEY, "Intruder");
+        engine.checkMissingMarker(b("plain"), null, null, KEY + "/other", "Repeater");
+        assertEquals(1, warn.size());
+    }
+
+    // ---------- raw deflate ----------
+    @Test
+    void rawDeflateNeedsHeader() {
+        byte[] body = deflate(TEXT, true);
+        assertNull(decode(body));
+        Engine.Decoded d = engine.decode(body, "deflate", null, KEY, true);
+        assertArrayEquals(b(TEXT), d.plain());
+        assertArrayEquals(body, send(d, TEXT));
+        assertEquals("deflate", engine.encode(b(EDIT), d.marker(), KEY).encoding());
+        assertEquals(EDIT, inflate(send(d, EDIT), true));
+        assertNull(engine.decode(Bytes.concat(body, raw(0)), "deflate", null, KEY, true));
+    }
+
+    // ---------- 여러 스트림 ----------
+    @Test
+    void severalStreams() {
+        byte[] body = Bytes.concat(b("A"), zlib("first " + TEXT), b("-gap-"), gzip("second " + TEXT), zlib("third"));
+        assertEquals(List.of("first " + TEXT, "second " + TEXT, "third"), plains(body, null));
+        assertNull(decode(body));       // 하나만 보여 주면 나머지가 가려지므로 자동으로 바꾸지 않는다
+        assertEquals(1, log.size());
+        for (int i = 0; i < 3; i++) {
+            List<String> want = new ArrayList<>(plains(body, null));
+            want.set(i, EDIT);
+            assertEquals(want, plains(tab(body, null, i, EDIT), null));
+        }
+        TreeMap<Integer, byte[]> all = new TreeMap<>();
+        for (int i = 0; i < 3; i++) {
+            all.put(i, b("new" + i + EDIT));
+        }
+        assertEquals(List.of("new0" + EDIT, "new1" + EDIT, "new2" + EDIT),
+                plains(engine.applyEdits(body, null, null, KEY, all), null));
+    }
+
+    @Test
+    void partialAutoDecodeRestoresTheRest() {
+        cfg = cfg.withAutoDecodePartial(true);
+        for (byte[] body : List.of(Bytes.concat(zlib(TEXT), b("gap"), zlib("two")),
+                b("{\"a\":1,\"d\":\"" + b64(zlib(TEXT)) + "\",\"z\":\"끝\"}"))) {
+            Engine.Decoded d = decode(body);
+            assertArrayEquals(b(TEXT), d.plain());
+            assertArrayEquals(body, send(d, TEXT));
+            List<String> want = new ArrayList<>(plains(body, null));
+            want.set(0, EDIT);
+            assertEquals(want, plains(send(d, EDIT), null));
+        }
+    }
+
+    @Test
+    void lengthFieldsOfSeveralStreams() {
+        Function<String[], byte[]> make = t -> {
+            byte[] x = zlib(t[0]);
+            byte[] y = zlib(t[1]);
+            byte[] rest = Bytes.concat(u32(x.length), x, u32(y.length), y);
+            return Bytes.concat(b("MAGC"), u32(rest.length), rest);
+        };
+        byte[] body = make.apply(new String[]{TEXT, "second " + TEXT});
+        for (int i = 0; i < 2; i++) {
+            byte[] out = tab(body, null, i, EDIT);
+            assertEquals(EDIT, plains(out, null).get(i));
+            assertEquals(out.length - 8, Bytes.readUint(out, 4, 4, true));
+            int first = (int) Bytes.readUint(out, 8, 4, true);
+            assertEquals(out.length - 16 - first, Bytes.readUint(out, 12 + first, 4, true));
+        }
+    }
+
+    // ---------- 텍스트로 감싼 압축 ----------
+    @Test
+    void wrappedBodiesRoundTrip() {
+        byte[] data = Bytes.concat(b("MAGC"), u32(zlib(TEXT).length), zlib(TEXT));
+        String std = b64(data);
+        String url = Base64.getUrlEncoder().withoutPadding().encodeToString(data);
+        String mime = Base64.getMimeEncoder().encodeToString(data);
+        StringBuilder hex = new StringBuilder();
+        StringBuilder pct = new StringBuilder();
+        for (byte v : data) {
+            hex.append(String.format("%02X", v));
+            pct.append(String.format("%%%02x", v));
+        }
+        String esc = std.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D");
+        List<String[]> cases = List.of(
+                new String[]{"", std, "", null}, new String[]{"{\"d\":\"", std, "\"}", null},
+                new String[]{"{\"d\":\"", std.replace("/", "\\/"), "\"}", null},
+                new String[]{"{\"d\":\"", url, "\",\"n\":1}", null},
+                new String[]{"<d>", mime, "</d>", null}, new String[]{"<d>\n", mime + "\r\n", "</d>", null},
+                new String[]{"{\"d\":\"", mime.replace("\r\n", "\\n") + "\\n", "\"}", null},
+                new String[]{"a=1&d=", esc, "&z=2", FORM}, new String[]{"d=", pct.toString(), "&z=2", FORM},
+                new String[]{"{\"d\":\"", hex.toString(), "\"}", null},
+                new String[]{"{\"d\":\"", hex.toString().toLowerCase(), "\"}", null});
+        for (String[] c : cases) {
+            String name = c[0] + c[1].substring(0, 20);
+            byte[] body = b(c[0] + c[1] + c[2]);
+            assertEquals(List.of(TEXT), plains(body, c[3]), name);
+            assertArrayEquals(body, tab(body, c[3], 0, TEXT), name);
+            String out = new String(tab(body, c[3], 0, EDIT), StandardCharsets.UTF_8);
+            assertTrue(out.startsWith(c[0]) && out.endsWith(c[2]), name);
+            assertEquals(List.of(EDIT), plains(b(out), c[3]), name);
+            Segment s = engine.find(b(out), null, c[3]).get(0);
+            assertEquals(s.stream().len(), Bytes.readUint(s.inner(), 4, 4, true), name);
+            assertEquals(engine.find(body, null, c[3]).get(0).codec(), s.codec(), name);
+            assertEquals(s.codec(), TextCodec.of(s.codec().id()), name);
+        }
+    }
+
+    @Test
+    void severalWrappedValues() {
+        String body = "{\"a\":\"" + b64(zlib(TEXT)) + "\",\"token\":\"QWxhZGRpbjpvcGVuIHNlc2FtZQ==\",\"b\":\""
+                + b64(gzip("second " + TEXT)) + "\",\"c\":\"" + b64(deflate("third " + TEXT, true)) + "\"}";
+        assertEquals(List.of(TEXT, "second " + TEXT, "third " + TEXT), plains(b(body), null));
+        TreeMap<Integer, byte[]> edits = new TreeMap<>();
+        edits.put(0, b(EDIT));
+        edits.put(2, b("x" + EDIT));
+        byte[] out = engine.applyEdits(b(body), null, null, KEY, edits);
+        assertEquals(List.of(EDIT, "second " + TEXT, "x" + EDIT), plains(out, null));
+        assertTrue(new String(out, StandardCharsets.UTF_8).contains("\"token\":\"QWxhZGRpbjpvcGVuIHNlc2FtZQ==\""));
+    }
+
+    @Test
+    void wholeBodyBase64IsDecodedAutomatically() {
+        Engine.Decoded d = engine.decode(b(b64(zlib(TEXT))), "gzip", null, KEY, true);
+        assertFalse(d.dropEncoding());
+        assertEquals(EDIT, inflate(Base64.getDecoder().decode(send(d, EDIT)), false));
+    }
+
+    @Test
+    void wrappedSearchCanBeDisabled() {
+        cfg = cfg.withFormats(false, true, true);
+        assertTrue(plains(b(b64(zlib(TEXT))), null).isEmpty());
+        cfg = cfg.withFormats(true, false, false);
+        assertTrue(plains(b(b64(deflate(TEXT, true)) + " " + b64(gzip(TEXT))), null).isEmpty());
+    }
+
+    @Test
+    @Timeout(20)
+    void largeTextIsScannedInLinearTime() {
+        assertTrue(plains(b("a.b~".repeat(500_000)), null).isEmpty());
+        assertTrue(plains(b("%41%".repeat(500_000)), null).isEmpty());
+        assertTrue(plains(b("\\/".repeat(1_000_000)), null).isEmpty());
+        assertTrue(plains(b(("A".repeat(76) + "\n").repeat(30_000)), null).isEmpty());
+        assertTrue(plains(b(("eJ" + "A".repeat(20) + ",").repeat(100_000)), null).isEmpty());
+    }
+
+    // ---------- 길이 필드 ----------
+    byte[] roundtrip(BiFunction<Integer, Integer, byte[]> prefix, String suffix) {
+        byte[] c = zlib(TEXT);
+        byte[] pre = prefix.apply(c.length, b(TEXT).length);
+        byte[] body = send(decode(Bytes.concat(pre, c, b(suffix))), EDIT);
+        int newC = body.length - pre.length - suffix.length();
+        assertEquals(EDIT, inflate(sub(body, pre.length, pre.length + newC), false));
+        assertArrayEquals(prefix.apply(newC, b(EDIT).length), sub(body, 0, pre.length));
+        return body;
+    }
+
+    @Test
+    void lengthFieldFormulas() {
+        roundtrip((c, p) -> Bytes.concat(b("MAGC"), u32(c)), "");
+        roundtrip((c, p) -> raw(1, 2, 3, c, c >> 8), "");
+        roundtrip((c, p) -> Bytes.concat(u32(p), u32(c)), "");
+        roundtrip((c, p) -> u32(c + 4), "TAIL");
+        roundtrip((c, p) -> Bytes.concat(u32(c + 10), raw(1, 2, 3, 4, 5, 6)), "TAIL");
+        roundtrip((c, p) -> Bytes.concat(b("MAGC"), raw(c + 12, (c + 12) >> 8, 0, 0, -1, -1, -1, -1)), "");
+        roundtrip((c, p) -> Bytes.concat(b("MAGC"), u32(p + 4)), "");
+    }
+
+    @Test
+    void lengthFieldCanBeDisabledOrLost() {
+        byte[] c = zlib(TEXT);
+        byte[] body = Bytes.concat(u32(c.length), c);
+        Engine.Decoded d = decode(body);
+        engine.clear();
+        assertEquals(send(d, EDIT).length - 4, Bytes.readUint(send(d, EDIT), 0, 4, true));
+        cfg = cfg.withAutoLengthFields(false);
+        assertEquals(c.length, Bytes.readUint(send(d, EDIT), 0, 4, true));
+        assertEquals(c.length, Bytes.readUint(tab(body, null, 0, EDIT), 0, 4, true));
+    }
+
+    static LengthFields.Sample sample(byte[] prefix, int c, int p) {
+        return new LengthFields.Sample(prefix, c, p, 0);
+    }
+
+    static LengthFields.Field field(int pos, int size, boolean confirmed) {
+        return new LengthFields.Field(pos, size, true, LengthFields.Kind.COMPRESSED, confirmed);
+    }
+
+    @Test
+    void smallFieldsNeedAnotherRequest() {
+        byte[] two = raw(1, 1, 44, 5);
+        byte[] three = raw(9, 0, 1, 44, 5, 6);
+        assertTrue(LengthFields.find(sample(two, 300, 900), List.of()).fields().isEmpty());
+        assertEquals(List.of(field(1, 2, true)), LengthFields.find(sample(two, 300, 900),
+                List.of(sample(raw(1, 2, 88, 5), 600, 2000))).fields());
+        assertTrue(LengthFields.find(sample(three, 300, 900), List.of()).fields().isEmpty());
+        assertEquals(List.of(field(1, 3, true)), LengthFields.find(sample(three, 300, 900),
+                List.of(sample(raw(9, 0, 2, 88, 5, 6), 600, 2000))).fields());
+    }
+
+    @Test
+    void otherRequestsRejectCoincidence() {
+        LengthFields.Sample me = sample(u32(300), 300, 900);
+        LengthFields.Result r = LengthFields.find(me, List.of(sample(u32(300), 600, 2000)));
+        assertTrue(r.fields().isEmpty());
+        assertEquals(1, r.rejected().size());
+        // 길이가 같은 요청은 증거가 아니다
+        assertEquals(List.of(field(0, 4, false)), LengthFields.find(me, List.of(sample(u32(7), 300, 900))).fields());
+        // 하나쯤 다른 요청이 섞여도 절반 이상이 맞으면 인정한다
+        assertEquals(List.of(field(0, 4, true)), LengthFields.find(me,
+                List.of(sample(u32(600), 600, 2000), sample(b("ABCD"), 700, 2100))).fields());
+    }
+
+    @Test
+    void ambiguousAndTinyValues() {
+        assertEquals(List.of(field(0, 4, false)),
+                LengthFields.find(sample(raw(0, 0, 0, 100, 0, 0, 0, 0), 100, 5000), List.of()).fields());
+        assertTrue(LengthFields.find(sample(u32(1), 100, 1), List.of()).fields().isEmpty());
+        // 압축 길이와 평문 길이가 같으면 어느 쪽인지 알 수 없다
+        assertArrayEquals(u32(100), LengthFields.update(sample(u32(100), 100, 100), 120, 130, List.of(), log::add));
+        // 필드 크기를 넘는 길이
+        assertArrayEquals(raw(0, 100), LengthFields.update(sample(raw(0, 100), 100, 5000), 70000, 90000, List.of(),
+                log::add));
+        assertEquals(2, log.size());
+    }
+
+    // ---------- 캐시 ----------
+    @Test
+    void cacheIsBoundedByBytes() {
+        LruCache<byte[]> c = new LruCache<>(3, v -> v.length);
+        for (int i = 0; i < 5; i++) {
+            c.put("" + i, new byte[10], 25);
+        }
+        assertEquals(20, c.bytes());
+        assertNull(c.get("2"));
+        assertFalse(c.put("big", new byte[26], 25));
+        assertNotNull(c.get("4"));
+    }
+}

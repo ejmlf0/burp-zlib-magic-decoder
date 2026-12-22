@@ -1,12 +1,12 @@
-# Zlib Magic Decoder (Burp Suite / Jython)
+# Zlib Magic Decoder (Burp Suite)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Burp Suite Community 2026.12.4](https://img.shields.io/badge/Burp_Suite-2026.12.4_tested-orange.svg)
-![Jython 2.7](https://img.shields.io/badge/Jython-2.7-blue.svg)
+![Montoya API](https://img.shields.io/badge/API-Montoya-blue.svg)
 
-HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플리케이션을 Burp에서 평문으로 보고, 수정하고, 다시 압축해서 보낼 수 있게 해 주는 Burp Suite 익스텐션입니다.
+HTTP 바디 안에 **zlib / gzip / deflate 압축 데이터**를 실어 보내는 애플리케이션을 Burp에서 평문으로 보고, 수정하고, 다시 압축해서 보낼 수 있게 해 주는 Burp Suite 익스텐션입니다.
 
-특정 솔루션에 맞춘 하드코딩은 없습니다. 바디 앞부분에서 압축 시그니처를 찾고, 실제로 끝까지 풀리는지 검증한 뒤에 처리합니다. 압축 스트림 앞에 비압축 헤더(prefix)가 붙는 프로토콜에도 그대로 쓸 수 있습니다.
+특정 솔루션에 맞춘 하드코딩은 없습니다. 바디 앞부분에서 압축 시그니처를 찾고, 실제로 끝까지 풀리는지 검증한 뒤에 처리합니다. 압축 스트림 앞에 비압축 헤더(prefix)가 붙는 프로토콜, JSON이나 폼 값 안에 Base64 등으로 들어간 압축 데이터, 압축 데이터가 여러 개인 바디에도 쓸 수 있습니다.
 
 ![Zlib Decoded 탭에서 압축된 요청과 응답을 평문으로 본 화면](docs/images/02_zlib_decoded_tab.png)
 
@@ -30,6 +30,12 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 
 ![Repeater에서 값을 수정해 전송한 화면](docs/images/04_repeater_edited.png)
 
+위 화면은 1.x(Python)에서 찍은 것이라 마커의 `v=2` 같은 세부 표기는 조금 다릅니다.
+
+**JSON 안의 Base64 압축 데이터.** 압축 데이터가 여러 개면 목록에서 골라 보고 고칩니다.
+
+![Zlib Decoded 탭에서 압축 데이터를 고르는 목록](docs/images/07_wrapped_streams.png)
+
 ---
 
 ## 특징
@@ -38,7 +44,10 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 |---|---|
 | zlib 탐지 | `CM=8`, `(CMF*256+FLG) % 31 == 0` 헤더 규칙 검사. `78 01` / `78 5E` / `78 9C` / `78 DA` 등 모든 레벨·윈도우 크기 지원 |
 | 오탐 방지 | 시그니처만 보지 않고 끝까지 inflate. zlib은 Adler-32, gzip은 CRC32 검증 |
-| gzip | `1F 8B 08` + FEXTRA / FNAME / FCOMMENT / FHCRC 헤더 파싱 |
+| gzip | `1F 8B 08` + FEXTRA / FNAME / FCOMMENT / FHCRC 헤더 파싱. 재압축할 때 원본 헤더 유지 |
+| raw deflate | `Content-Encoding: deflate` 본문 전체가 한 스트림일 때. 텍스트로 감싼 데이터는 풀린 내용이 텍스트일 때만 |
+| 텍스트로 감싼 압축 | JSON, XML, 폼 값 안의 Base64(일반/URL-safe/줄바꿈), 16진수, 퍼센트 인코딩. 원본과 같은 방식으로 다시 감쌈 |
+| 여러 개의 압축 데이터 | 바디 하나에서 최대 64개까지 탭의 목록에서 골라 편집 |
 | prefix/suffix 보존 | 압축 스트림 앞뒤의 비압축 데이터를 그대로 보관했다가 재압축 시 다시 붙임 |
 | 재압축 레벨 | 원본 zlib 헤더의 FLEVEL과 윈도우 크기에 맞춰 재압축 (`78 9C`, `48 89` 같은 헤더 바이트 유지) |
 | 원본 유지 | 평문을 수정하지 않은 요청은 재압축하지 않고 원본 압축 바이트를 그대로 전송 |
@@ -47,7 +56,7 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 | 메시지 에디터 탭 | `Zlib Decoded` 탭에서 평문 보기/편집. 요청 탭에서 수정하면 자동 재압축 |
 | Proxy 자동 디코딩 | Proxy 요청을 평문으로 바꿔 히스토리/인터셉트에 남김. 서버로는 재압축해서 전송 |
 | 툴 응답 디코딩 | Repeater / Intruder / Scanner 응답을 평문으로 치환 (Proxy 응답은 클라이언트 보호를 위해 미변경) |
-| 헤더 정합성 | `Content-Length`는 `buildHttpMessage`로 자동 재계산. 디코딩 시 `Content-Encoding: gzip/deflate`를 제거해 마커에 기록하고, 재압축 시 복원 |
+| 헤더 정합성 | `Content-Length` 자동 재계산. 디코딩 시 `Content-Encoding: gzip/deflate`를 제거해 마커에 기록하고, 재압축 시 복원 |
 | 마커 크기 고정 | prefix/suffix가 작으면 헤더에 인라인, 크면(기본 1KB 초과) 내부 LRU 캐시 ID만 기록 |
 | 마커 무결성 | 마커 필드에 CRC32 체크섬. 체크섬이 없거나 값이 깨지면 재압축하지 않고 경고만 남김 (익스텐션은 계속 동작) |
 | 바이너리 평문 | NUL 또는 제어문자 비율 5% 이상이면 바이너리로 판정 → 탭을 읽기 전용으로 전환하고 경고 배너 표시 |
@@ -56,57 +65,33 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 
 ---
 
-## 요구사항
-
-추가로 `pip install` 할 라이브러리는 **없습니다.** 필요한 것은 아래 세 가지뿐입니다.
-
-| 구성요소 | 제공 주체 | 비고 |
-|---|---|---|
-| `burp` 모듈 (`IBurpExtender` 등) | Burp Suite가 런타임에 주입 | Legacy Extender API. Burp Pro/Community 최신 버전에서도 Python 익스텐션은 이 API로 동작 |
-| `java.util.zip`, `java.io`, `jarray` 등 | JDK / Jython 표준 | 별도 설치 불필요 |
-| **Jython standalone JAR** | 직접 다운로드 | 2.7.3 이상 권장 (예: `jython-standalone-2.7.4.jar`) |
-
-> 파이썬 `zlib` 모듈은 쓰지 않습니다. Jython의 `zlib` 구현 차이를 피하고, 남은 바이트 수(trailing data)를 정확히 알기 위해 `java.util.zip.Inflater` / `Deflater`를 직접 사용합니다.
-
----
-
 ## 설치
 
-### 1. Jython standalone JAR 다운로드
+Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지원하는 Burp Suite(Community 포함)만 있으면 됩니다. 2026.12.4에서 확인했습니다.
 
-- https://www.jython.org/download 에서 **Jython Standalone** JAR을 받습니다.
-  (Maven Central `org.python:jython-standalone`에서도 받을 수 있습니다.)
-- **installer JAR이 아니라 standalone JAR**이어야 합니다.
-- 경로에 한글이나 공백이 없는 위치에 두는 것이 좋습니다. 예: `C:\jython\jython-standalone-2.7.4.jar`
+### 1. JAR 준비
 
-### 2. Burp에 Jython 경로 설정
-
-1. Burp 상단 메뉴 **Extensions → Extensions settings** (버전에 따라 **Settings → Extensions**)
-2. **Python environment** 항목
-3. **Location of Jython standalone JAR file** 에서 위 JAR 선택
-4. (선택) **Folder for loading modules** 는 비워 둬도 됩니다
-
-> 구버전 Burp(2020 이전)는 **Extender → Options → Python Environment**에 있습니다.
-
-### 3. 익스텐션 로드
-
-1. 이 저장소를 clone 하거나 `zlib_magic_decoder.py` 하나만 내려받습니다.
-2. **Extensions → Installed → Add**
-3. **Extension type**: `Python`
-4. **Extension file**: `zlib_magic_decoder.py` 선택
-5. **Next** → Output 탭에 아래 로그가 나오면 정상입니다.
+[Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.0.0.jar`를 받거나 직접 빌드합니다. 빌드에는 JDK 17 이상이 필요합니다.
 
 ```
-[Zlib Magic Decoder] loaded. auto-proxy-req=True, tool-resp=True, scope-only=True, scan=2048, inline<=1024
+./gradlew jar          # Windows: gradlew.bat jar
 ```
 
-![Extensions의 Output 탭에 로드 로그가 나온 화면](docs/images/05_extension_loaded.png)
+결과는 `build/libs/burp-zlib-magic-decoder-2.0.0.jar`입니다.
 
-> 설정 상수를 바꾼 뒤에는 Installed 목록에서 체크박스를 껐다 켜면(또는 Ctrl+클릭) 다시 로드됩니다.
+### 2. 익스텐션 로드
 
-### 4. 타깃을 Scope에 추가
+1. 1.x(Python)를 쓰고 있었다면 **Extensions → Installed**에서 먼저 제거합니다. 둘을 함께 켜면 같은 요청을 두 번 처리합니다.
+2. **Add** → **Extension type**: `Java` → JAR 선택 → **Next**
+3. Output 탭에 아래 로그가 나오면 정상입니다.
 
-기본값이 `IN_SCOPE_ONLY = True`이므로 **Target → Scope**에 대상 호스트를 넣어야 자동 디코딩이 동작합니다. 메시지 에디터 탭은 스코프와 상관없이 항상 동작합니다.
+```
+[Zlib Magic Decoder] 2.0.0 로드됨. 설정: Settings > Extensions > Zlib Magic Decoder
+```
+
+### 4. 타깃을### 3. 타깃을 Scope에 추가
+
+기본 설정이 `Scope 대상만 자동 처리`이므로 **Target → Scope**에 대상 호스트를 넣어야 자동 디코딩이 동작합니다. 메시지 에디터 탭은 스코프와 상관없이 항상 동작합니다.
 
 ---
 
@@ -117,27 +102,28 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 압축 바디가 탐지된 메시지에는 Request/Response 뷰어에 **`Zlib Decoded`** 탭이 생깁니다.
 
 - 평문 확인, 검색, 복사 가능
-- 탭 위쪽 배너에 포맷, 스트림 위치, 압축 전후 크기가 표시됩니다.
+- 탭 위쪽에 포맷, 위치, 압축 전후 크기가 표시됩니다. 압축 데이터가 여러 개면 목록에서 고릅니다. 여러 개를 고친 뒤 한 번에 전송해도 됩니다.
 - 평문이 **바이너리**(NUL 포함 또는 제어문자 비율 5% 이상)로 판정되면 탭이 **읽기 전용**으로 바뀌고 경고 배너가 뜹니다. 텍스트 에디터로 저장하면서 바이트가 깨지는 것을 막기 위해서입니다.
 - 텍스트를 건드렸더라도 바이트가 원본과 같으면(문자셋 왕복만 일어난 경우) 원본 요청을 그대로 둡니다.
 - Repeater / Intercept처럼 편집 가능한 곳에서 탭 내용을 수정하면, 원래 탭으로 돌아오거나 전송할 때 **자동으로 재압축 + prefix/suffix 복원**됩니다.
 
-### B. Proxy 요청 자동 디코딩 (`AUTO_DECODE_PROXY_REQUESTS = True`)
+### B. Proxy 요청 자동 디코딩
 
 ```
-클라이언트 ──(압축)──▶ [ProxyListener: 평문화 + 마커 헤더] ──▶ 히스토리/인터셉트(평문)
+클라이언트 ──(압축)──▶ [Proxy 핸들러: 평문화 + 마커 헤더] ──▶ 히스토리/인터셉트(평문)
                                                               │
-서버 ◀──(재압축)── [HttpListener: 마커 확인 → 재압축 → 마커 제거] ◀┘
+서버 ◀──(재압축)── [HTTP 핸들러: 마커 확인 → 재압축 → 마커 제거] ◀┘
 ```
 
+- 압축 데이터 **하나가 본문의 전부일 때만** 자동으로 바꿉니다. prefix/suffix가 붙은 바디와 본문 전체가 Base64인 바디도 포함됩니다. JSON의 일부 값만 압축됐거나 압축 데이터가 여러 개면 나머지 내용이 가려지므로 그대로 두고, 탭에서 보고 고칩니다. 이런 요청도 첫 번째 데이터의 평문으로 바꾸려면 `일부만 압축된 본문도 자동 디코딩`을 켜세요.
 - Proxy History와 Intercept에서 **평문 + `X-Zlib-Decoder` 헤더**가 보입니다.
 - 이 요청을 **Repeater / Intruder로 보내면 평문 상태에서 바로 파라미터를 수정·퍼징**할 수 있습니다. 실제 전송 직전에 자동으로 재압축됩니다.
 - 평문을 수정하지 않았으면 재압축하지 않고 **원본 압축 바이트를 그대로** 보냅니다. 원본은 내부 캐시(합계 64MB)에 두므로, Burp를 재시작했거나 캐시에서 밀려난 요청은 재압축해서 보냅니다.
 - `X-Zlib-Decoder` 헤더에는 재압축에 필요한 정보가 들어 있습니다. **지우면 재압축이 안 되니 지우지 마세요.** 서버로는 전송되지 않습니다.
 
 ```
-X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; ce=gzip; orig=<id>; pre=<b64>; suf=<b64>; crc=1a2b3c4d   # 인라인
-X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; orig=<id>; id=9f0c2e7d4b1a6c83; crc=5e6f7a8b             # 캐시 ID
+X-Zlib-Decoder: v=3; fmt=zlib; lvl=6; ce=gzip; orig=<id>; pre=<b64>; suf=<b64>; crc=1a2b3c4d   # 인라인
+X-Zlib-Decoder: v=3; fmt=zlib; lvl=6; orig=<id>; id=9f0c2e7d4b1a6c83; crc=5e6f7a8b             # 캐시 ID
 ```
 
 | 필드 | 의미 |
@@ -146,16 +132,19 @@ X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; orig=<id>; id=9f0c2e7d4b1a6c83; crc=5e6f7a
 | `clen` / `plen` | 원본 압축 길이와 평문 길이. prefix의 길이 필드를 찾는 데 사용. prefix가 있을 때만 기록 |
 | `win` | zlib 윈도우 크기(CINFO). 32KB보다 작을 때만 기록 |
 | `orig` | 원본 압축 스트림의 내부 캐시 키. 평문이 그대로면 이 원본을 전송 |
+| `enc` | Base64 등 텍스트로 감싼 방식. 감쌌을 때만 |
+| `gh` | 원본 gzip 헤더(Base64). gzip일 때만 |
 | `ce` | 디코딩하면서 제거한 `Content-Encoding` 값. 재압축할 때 다시 붙임 |
-| `pre` / `suf` | 압축 스트림 앞뒤의 비압축 바이트(Base64). 합계가 `INLINE_LIMIT` 이하일 때만 |
+| `pre` / `suf` | 압축 스트림 앞뒤의 비압축 바이트(Base64). 합계가 `마커 인라인 한도` 이하일 때만 |
+| `opre` / `osuf` | 텍스트로 감싼 데이터 앞뒤의 본문(Base64) |
 | `id` | prefix/suffix가 클 때 내부 캐시 키. **Burp를 재시작하거나 캐시(기본 1,000건, 합계 128MB)에서 밀려나면 복원할 수 없습니다.** 이 경우 경고를 남기고 평문 그대로 전송하니, 저장해 둔 Repeater 탭은 Proxy에서 새로 받아 오세요 |
 | `crc` | 위 필드들의 CRC32. Intruder 등으로 헤더 값이 바뀌거나 이 필드가 없으면 재압축하지 않고 경고 |
 
 - 마커를 지운 채 디코딩했던 엔드포인트로 평문을 보내면 Output/Errors 탭에 경고가 한 번 찍힙니다. 요청 자체는 막지 않습니다.
 
-### C. 툴 응답 자동 디코딩 (`DECODE_RESPONSES_IN_TOOLS = True`)
+### C. 툴 응답 자동 디코딩
 
-- Repeater / Intruder / Scanner의 응답 바디를 평문으로 바꿉니다. Intruder grep이나 Scanner 탐지가 평문 기준으로 동작합니다.
+- Repeater / Intruder / Scanner의 응답 바디를 평문으로 바꿉니다. 자동으로 바꾸는 조건은 요청과 같습니다. Intruder grep이나 Scanner 탐지가 평문 기준으로 동작합니다.
 - **Proxy 응답은 변경하지 않습니다.** 브라우저나 전용 런타임이 평문 응답을 받으면 깨지기 때문입니다. Proxy 응답은 `Zlib Decoded` 탭으로 보세요.
 
 ---
@@ -184,28 +173,32 @@ python examples/zlib_test_server.py
 
 ---
 
-## 설정 (파일 상단 상수)
+## 설정
 
-| 상수 | 기본값 | 설명 |
+**Settings → Extensions → Zlib Magic Decoder**에서 바꿉니다. 바로 적용되고, Burp를 다시 켜도 유지됩니다.
+
+![설정 화면](docs/images/06_settings.png)
+
+| 설정 | 기본값 | 설명 |
 |---|---|---|
-| `AUTO_DECODE_PROXY_REQUESTS` | `True` | Proxy 요청 평문화 + 송신 시 재압축 |
-| `DECODE_RESPONSES_IN_TOOLS` | `True` | Proxy 외 툴의 응답 평문화 |
-| `IN_SCOPE_ONLY` | `True` | 자동 처리를 Target Scope 대상으로 한정 |
-| `SCAN_LIMIT` | `2048` | 바디 앞에서 시그니처를 찾는 최대 범위(바이트). prefix가 이보다 길면 늘릴 것 |
-| `MIN_STREAM_LEN` | `8` | 이보다 짧은 스트림은 무시 |
-| `MAX_DECODED` | `64MB` | 압축 해제 결과 최대 크기 |
-| `MAX_WASTED` | `64MB` | 가짜 후보를 풀어 보는 데 쓰는 바디별 최대 총량. 넘으면 탐색을 멈추고 경고 |
-| `ALLOW_GZIP` | `True` | gzip 스트림도 탐지 |
-| `VERBOSE` | `False` | 디코딩/재압축 로그를 Output 탭에 출력 |
-| `MARKER` | `X-Zlib-Decoder` | 마커 헤더 이름 |
-| `INLINE_LIMIT` | `1024` | prefix+suffix Base64 합계가 이 이하면 헤더 인라인, 초과하면 캐시 ID |
-| `CACHE_MAX` | `1000` | prefix/suffix 캐시 최대 건수 (LRU) |
-| `PREFIX_CACHE_BYTES` | `128MB` | prefix/suffix 캐시의 최대 합계 크기 (LRU). 요청 하나가 이보다 크면 자동 디코딩하지 않고 경고 |
-| `ORIG_CACHE_BYTES` | `64MB` | 원본 압축 스트림 캐시의 최대 합계 크기 (LRU) |
-| `AUTO_DECODE_BINARY` | `True` | 평문이 바이너리여도 Proxy 자동 디코딩할지. `False`면 탭에서만 확인 |
-| `AUTO_LENGTH_FIELDS` | `True` | 평문을 수정하면 prefix 안의 길이 필드를 자동 갱신 |
-| `BINARY_RATIO` | `0.05` | 바이너리 판정 기준 (제어문자 비율) |
-| `WARN_MISSING_MARKER` | `True` | 마커 없이 평문이 나갈 때 경고 |
+| Proxy 요청 자동 디코딩 | 켬 | Proxy 요청 평문화 + 송신 시 재압축 |
+| 툴 응답 자동 디코딩 | 켬 | Proxy 외 툴의 응답 평문화 |
+| Scope 대상만 자동 처리 | 켬 | 자동 처리를 Target Scope 대상으로 한정 |
+| 바이너리 평문도 자동 디코딩 | 켬 | 끄면 바이너리 평문은 탭에서만 확인 |
+| 일부만 압축된 본문도 자동 디코딩 | 끔 | 켜면 첫 번째 압축 데이터의 평문만 남고 나머지 본문은 화면에서 가려짐. 요청은 전송할 때 복원 |
+| 텍스트로 감싼 압축 찾기 | 켬 | Base64, 16진수, 퍼센트 인코딩 안의 압축 데이터 |
+| raw deflate 찾기 | 켬 | zlib/gzip 헤더가 없는 deflate |
+| gzip 찾기 | 켬 | gzip 스트림도 탐지 |
+| 길이 필드 자동 갱신 | 켬 | 평문을 수정하면 prefix 안의 길이 필드를 자동 갱신 |
+| 마커 유실 경고 | 켬 | 마커 없이 평문이 나갈 때 경고 |
+| 자세한 로그 | 끔 | 디코딩/재압축 로그를 Output 탭에 출력 |
+| 탐색 범위 (바이트) | 2048 | 압축 데이터의 시작을 찾는 범위. prefix가 이보다 길면 늘릴 것 |
+| 마커 인라인 한도 (바이트) | 1024 | 앞뒤 데이터가 이보다 크면 헤더 대신 캐시에 보관. 최대 16384 |
+| 압축 해제 한도 (MB) | 64 | 압축 해제 결과 최대 크기. 최대 1024 |
+| 앞뒤 데이터 캐시 (MB) | 128 | 캐시의 최대 합계 크기 (LRU, 1,000건). 요청 하나가 이보다 크면 자동 디코딩하지 않고 경고 |
+| 원본 압축 캐시 (MB) | 64 | 수정하지 않은 요청을 원본 그대로 보내기 위한 캐시 (LRU, 1,000건) |
+
+가짜 후보를 풀어 보는 데 쓰는 총량은 바디마다 64MB로 고정되어 있습니다. 넘으면 탐색을 멈추고 경고합니다.
 
 ---
 
@@ -213,7 +206,7 @@ python examples/zlib_test_server.py
 
 일부 솔루션은 prefix 안에 **압축 데이터 길이**나 **원본 길이** 필드를 넣습니다. 평문을 수정하면 길이가 달라지므로, 이 필드를 그대로 두면 서버가 요청을 거부하거나 파싱 오류를 냅니다.
 
-`AUTO_LENGTH_FIELDS = True`(기본값)이면 원본 요청의 길이와 값이 일치하는 필드를 찾아 새 길이로 바꿉니다. 수정하지 않은 요청은 건드리지 않습니다.
+`길이 필드 자동 갱신`이 켜져 있으면(기본값) 원본 요청의 길이와 값이 일치하는 필드를 찾아 새 길이로 바꿉니다. 수정하지 않은 요청은 건드리지 않습니다.
 
 | 항목 | 찾는 범위 |
 |---|---|
@@ -224,27 +217,27 @@ python examples/zlib_test_server.py
 
 **다른 요청과 대조:** Proxy를 거친 원본 요청을 host/path마다 최근 8건까지 기억해 두고, prefix 크기가 같고 압축/평문 길이가 다른 요청에서도 같은 위치가 길이와 맞는지 확인합니다. 맞지 않으면 우연히 같은 값으로 보고 바꾸지 않습니다. 같은 기능을 길이가 다른 요청으로 **두 번 이상 Proxy에 통과시키면** 가장 정확합니다. 기록은 Burp를 재시작하면 사라집니다.
 
-Proxy 요청과 Repeater / Intruder 전송에서 갱신하면 Output 탭에 로그가 남습니다. `Zlib Decoded` 탭에서 직접 수정한 경우에는 필드는 갱신되지만 로그는 남지 않습니다.
+Base64 등으로 감싼 데이터 안의 길이 필드도 갱신합니다. 압축 데이터가 여러 개면 각 데이터 바로 앞 구간과 맨 앞의 전체 길이를 갱신합니다. 갱신하면 Output 탭에 로그가 남습니다.
 
 ```
 [Zlib Magic Decoder] 길이 필드 갱신: 301 -> 56 (offset 2, 4바이트 big-endian, 압축 길이)
 ```
 
-대조할 요청이 아직 없을 때는 길이와 우연히 같은 값이 들어 있는 다른 필드도 바뀔 수 있습니다. 대조한 필드에는 로그 끝에 `다른 요청과 대조함`이 붙습니다. 로그의 offset이 길이 필드가 아니라면 `AUTO_LENGTH_FIELDS = False`로 끄세요. 어느 길이인지 정할 수 없는 필드는 바꾸지 않고 로그만 남깁니다.
+대조할 요청이 아직 없을 때는 길이와 우연히 같은 값이 들어 있는 다른 필드도 바뀔 수 있습니다. 대조한 필드에는 로그 끝에 `다른 요청과 대조함`이 붙습니다. 로그의 offset이 길이 필드가 아니라면 설정에서 `길이 필드 자동 갱신`을 끄세요. 어느 길이인지 정할 수 없는 필드는 바꾸지 않고 로그만 남깁니다.
 
-### 직접 처리하기: `adjust_prefix()`
+### 직접 처리하기: `PrefixAdjuster`
 
-체크섬이나 문자열로 된 길이처럼 자동으로 찾지 못하는 필드는 `adjust_prefix()`에서 갱신합니다. 자동 갱신이 끝난 prefix가 들어오고, 반환한 값이 그대로 전송됩니다.
+체크섬이나 문자열로 된 길이처럼 자동으로 찾지 못하는 필드는 [`PrefixAdjuster.adjust()`](src/main/java/zlibmagic/core/PrefixAdjuster.java)를 고쳐 다시 빌드합니다. 자동 갱신이 끝난 prefix가 들어오고, 반환한 값이 그대로 전송됩니다.
 
-```python
-def adjust_prefix(prefix, compressed, plain, fmt, is_request):
-    # 예: prefix 첫 4바이트가 압축 데이터의 CRC32(big-endian)인 경우
-    from java.nio import ByteBuffer
-    c = CRC32()
-    c.update(compressed)
-    p = Arrays.copyOf(prefix, len(prefix))
-    ByteBuffer.wrap(p).put(0, ByteBuffer.allocate(8).putLong(c.getValue()).array(), 4, 4)
-    return p
+```java
+static byte[] adjust(byte[] prefix, byte[] compressed, byte[] plain) {
+    // 예: prefix 첫 4바이트가 압축 데이터의 CRC32(big-endian)인 경우
+    java.util.zip.CRC32 c = new java.util.zip.CRC32();
+    c.update(compressed);
+    byte[] p = prefix.clone();
+    Bytes.writeUint(p, 0, 4, true, c.getValue());
+    return p;
+}
 ```
 
 ---
@@ -293,17 +286,17 @@ Repeater에서 **같은 탭으로 두 번 이상 전송할 때** 생기는 문�
 
 | 증상 | 확인할 것 |
 |---|---|
-| Add 시 `ImportError: No module named burp` | Extension type을 Python으로 선택했는지, Jython 경로가 설정됐는지 |
-| Jython 관련 에러 / 로드 실패 | installer JAR이 아닌 **standalone** JAR인지, 경로에 한글·공백이 없는지 |
+| 로드 실패 | Extension type을 `Java`로 선택했는지, Burp가 Montoya API를 지원하는 버전인지 |
 
 ### 디코딩·재압축
 
 | 증상 | 확인할 것 |
 |---|---|
-| `Zlib Decoded` 탭이 안 보임 | prefix가 `SCAN_LIMIT`보다 긴지, 프리셋 사전(FDICT) / raw deflate인지, PNG/PDF 파일 안의 스트림인지 |
-| 자동 디코딩이 안 됨 | Target Scope 등록 여부, `IN_SCOPE_ONLY` 값 |
-| 재전송 시 서버 오류 | Output 탭의 `길이 필드 갱신` 로그 확인. 자동으로 찾지 못하는 필드는 `adjust_prefix()` 구현. `X-Zlib-Decoder` 헤더를 지우지 않았는지 |
-| 같은 요청이 두 번 처리됨 | 비슷한 기능의 다른 익스텐션(Pentagrid zlib-body 등)이 동시에 켜져 있는지 |
+| `Zlib Decoded` 탭이 안 보임 | prefix가 `탐색 범위`보다 긴지, 프리셋 사전(FDICT)인지, `Content-Encoding: deflate` 헤더가 없는 raw deflate인지, PNG/PDF 파일 안의 스트림인지 |
+| 자동 디코딩이 안 됨 | Target Scope 등록 여부. 본문 일부만 압축됐거나 압축 데이터가 여러 개면 자동으로 바꾸지 않고 Output 탭에 한 번 알림 |
+| 텍스트로 감싼 데이터를 고친 뒤 서버 오류 | 원본만으로 표기 방식을 알 수 없으면(`+/-_=`가 하나도 없는 Base64) 일반 Base64에 `=` 패딩으로 다시 감쌈. URL-safe나 패딩 없는 형식만 받는 서버면 Raw 탭에서 직접 고칠 것 |
+| 재전송 시 서버 오류 | Output 탭의 `길이 필드 갱신` 로그 확인. 자동으로 찾지 못하는 필드는 `PrefixAdjuster` 구현. `X-Zlib-Decoder` 헤더를 지우지 않았는지 |
+| 같은 요청이 두 번 처리됨 | 1.x(Python) 버전이나 비슷한 기능의 다른 익스텐션(Pentagrid zlib-body 등)이 동시에 켜져 있는지 |
 | 탭이 편집되지 않음 | 평문이 바이너리로 판정된 경우. 배너 문구 확인. 꼭 수정해야 하면 Hex 편집 후 직접 재압축 |
 | 두 번째 전송부터 실패하거나 한글이 깨짐 | [한글 깨짐·압축 손상](#burp-repeater-주의-사항-한글-깨짐압축-손상) 참고 |
 | 한글이 □로 보임 | 글꼴에 한글이 없는 경우. **Settings → User interface → Message editor**에서 글꼴을 `DialogInput` 등 한글이 있는 것으로 변경 |
@@ -315,10 +308,10 @@ Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐�
 
 | 경고 | 확인할 것 |
 |---|---|
-| `marker invalid ... cache miss` 경고 | Burp 재시작 또는 캐시 만료. Proxy에서 요청을 새로 받아 Repeater로 보내기. 자주 겪으면 `INLINE_LIMIT`을 늘릴 것 |
-| `marker invalid ... checksum mismatch` / `checksum missing` 경고 | 마커 헤더 값이 수정됨. Intruder 페이로드 위치에 마커가 포함되지 않았는지 확인 |
-| `압축 스트림 탐색 중단` 경고 | 가짜 후보가 많은 바디. 정상 바디라면 `MAX_WASTED`를 늘릴 것 |
-| `PREFIX_CACHE_BYTES 보다 커서` 경고 | 압축 스트림 앞뒤 데이터가 너무 커서 자동 디코딩을 건너뜀. 필요하면 값을 늘릴 것 |
+| `마커가 올바르지 않아 ... cache miss` 경고 | Burp 재시작 또는 캐시 만료. Proxy에서 요청을 새로 받아 Repeater로 보내기. 자주 겪으면 `마커 인라인 한도`를 늘릴 것 |
+| `마커가 올바르지 않아 ... checksum mismatch` / `checksum missing` 경고 | 마커 헤더 값이 수정됨. Intruder 페이로드 위치에 마커가 포함되지 않았는지 확인 |
+| `압축 스트림 탐색 중단` 경고 | 가짜 후보가 많은 바디. 이 바디는 자동으로 풀지 않고 원본 그대로 보냄 |
+| `캐시 한도보다 커서` 경고 | 압축 스트림 앞뒤 데이터가 너무 커서 자동 디코딩을 건너뜀. 필요하면 값을 늘릴 것 |
 | `헤더 없이 평문 바디가 전송됨` 경고 | 디코딩했던 엔드포인트로 마커 없는 평문이 나감. `X-Zlib-Decoder` 헤더를 지웠는지 확인. 의도한 전송이면 무시해도 됨 |
 | `압축을 풀 수 없는 바이너리 바디가 ...` | 압축 스트림이 손상된 채 전송됐을 가능성이 높음. [한글 깨짐·압축 손상](#burp-repeater-주의-사항-한글-깨짐압축-손상)의 A 확인 |
 
@@ -326,7 +319,17 @@ Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐�
 
 ## 동작 확인 기록
 
-### 실제 Burp Suite (2026-12-22)
+### 2.0.0 (2026-12-22)
+
+- 환경: Linux, Burp Suite Community 2026.12.4, 로컬 테스트 서버
+- Proxy: zlib(prefix/suffix), gzip, raw deflate, 전체가 Base64인 바디, PNG 업로드를 수정하지 않고 보내면 원본 바이트 그대로 도착. 수정한 요청은 재압축되고 길이 필드도 맞음. HTTP/2 포함
+- 응답: Proxy 외 툴의 응답이 평문으로 바뀌고, PNG와 일부만 압축된 JSON은 그대로 유지
+- 화면: JSON 안의 Base64 압축 데이터 2개를 목록에서 골라 각각 고친 뒤 Repeater로 전송. 한글과 길이 필드 정상
+- 설정: 끈 항목이 바로 적용되고, Burp를 다시 켜도 유지
+
+아래는 1.x(Python) 버전의 기록입니다.
+
+### 1.x: 실제 Burp Suite (2026-12-22)
 
 - 환경: Windows, Burp Suite Community 2026.12.4, Jython 2.7.4
 - 대상: 같은 PC에 띄운 로컬 테스트 서버. 도착한 바디가 압축되어 있는지, prefix/suffix와 헤더가 유지되는지 서버에서 판정했습니다.
@@ -350,18 +353,23 @@ Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐�
 
 ## 테스트
 
-`tests/test_decoder.py`는 Burp 없이 Jython만으로 디코딩, 재압축, 마커, 길이 필드 갱신, 탭 편집 로직을 확인합니다. GitHub에서는 PR과 main push마다 자동으로 실행됩니다.
+Burp 없이 디코딩, 재압축, 마커, 길이 필드, 텍스트로 감싼 데이터, 여러 스트림을 확인합니다. GitHub에서는 PR과 main push마다 자동으로 실행됩니다.
 
 ```
-java -jar jython-standalone-2.7.4.jar tests/test_decoder.py
+./gradlew test
 ```
+
+## Python 버전
+
+1.x(Jython)의 마지막 코드는 [`legacy/`](legacy)에 있습니다. 더 이상 기능을 추가하지 않습니다. 1.x가 만든 `v=2` 마커가 붙은 Repeater 요청은 2.0.0에서도 보낼 수 있습니다. 단, `id=`가 있는 마커는 앞뒤 데이터가 이전 익스텐션의 메모리에만 있으므로 Proxy에서 새로 받아야 합니다.
 
 ---
 
 ## 한계
 
-- **raw deflate**(zlib/gzip 헤더 없는 deflate)는 시그니처가 없어서 자동 탐지 대상이 아닙니다.
-- 바디 안의 **첫 번째 압축 스트림만** 처리합니다.
+- **raw deflate**는 시그니처와 체크섬이 없어서, `Content-Encoding: deflate` 본문이나 텍스트로 감싼 데이터 전체가 한 스트림일 때만 찾습니다.
+- 여러 단계로 감싼 데이터(예: 압축 안의 Base64 압축)는 바깥쪽 한 단계만 풉니다.
+- brotli와 zstd는 지원하지 않습니다.
 - 프리셋 사전(FDICT)을 쓰는 zlib 스트림은 지원하지 않습니다.
 - PNG / PDF 파일 안의 압축 스트림은 의도적으로 풀지 않습니다.
 - 평문을 수정했을 때 재압축 결과가 원본과 바이트 단위로 같다는 보장은 없습니다. 압축 레벨은 맞추지만 구현체마다 출력이 다를 수 있습니다. 표준 inflate를 쓰는 서버라면 문제없습니다.
@@ -370,7 +378,7 @@ java -jar jython-standalone-2.7.4.jar tests/test_decoder.py
 
 ## 참고 및 출처
 
-- 구조(ProxyListener에서 이르게 디코딩, HttpListener에서 늦게 인코딩)는 Pentagrid의 글 [Teaching Burp a new HTTP Transport Encoding](https://www.pentagrid.ch/en/blog/teaching_burp_a_new_http_transport_encoding/)에서 소개한 패턴을 참고했습니다. 코드는 새로 작성했습니다.
+- 구조(Proxy에서 이르게 디코딩, 전송 직전에 늦게 인코딩)는 Pentagrid의 글 [Teaching Burp a new HTTP Transport Encoding](https://www.pentagrid.ch/en/blog/teaching_burp_a_new_http_transport_encoding/)에서 소개한 패턴을 참고했습니다. 코드는 새로 작성했습니다.
 
 ### 출처 확인 기록 (2026-12-21)
 
