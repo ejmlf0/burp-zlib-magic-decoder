@@ -167,37 +167,73 @@ def adjust_prefix(prefix, compressed, plain, fmt, is_request):
 
 ## 트러블슈팅
 
+- [Burp Repeater 주의 사항: 한글 깨짐·압축 손상 (Burp 자체 문제)](#burp-repeater-주의-사항-한글-깨짐압축-손상)
+- [설치·로드](#설치로드)
+- [디코딩·재압축](#디코딩재압축)
+- [경고 메시지](#경고-메시지)
+
+### Burp Repeater 주의 사항: 한글 깨짐·압축 손상
+
+Repeater에서 **같은 탭으로 두 번 이상 전송할 때** 생기는 문제입니다. Burp Community 2026.12.4(Windows)에서 확인했고, 익스텐션을 하나도 로드하지 않은 Burp에서도 재현되므로 이 익스텐션에서는 고칠 수 없습니다.
+
+| | A. 압축 손상 | B. 평문 한글 깨짐 |
+|---|---|---|
+| 증상 | 요청 쪽 `Zlib Decoded` 탭이 사라지고, 두 번째 전송부터 서버가 압축을 풀지 못함 | 두 번째 전송부터 편집창과 서버에 도착한 본문의 한글이 깨짐 |
+| 조건 | 문자 집합을 **UTF-8로 고정**하고, 압축된 원본 요청을 전송 | Burp를 켠 뒤 **처음 연 Repeater 탭**이 `User-Agent`·`Cookie` 같은 브라우저 헤더나 `X-Zlib-Decoder` 헤더가 있는 요청. 이후 탭에서 발생 |
+| 해결·우회 | 문자 집합을 자동 인식으로 변경. 또는 `Zlib Decoded` 탭을 연 채로 전송 | Burp를 다시 켜고, `Host` 등 기본 헤더만 있는 짧은 요청으로 첫 Repeater 탭을 만들어 둠 |
+
+**권장 설정:** 아래 두 가지를 함께 적용했을 때, 한글을 수정해 재압축한 요청이 3번 모두 정상으로 도착했습니다.
+
+1. **Settings → User interface → Message editor → Character sets**에서 **Recognize automatically based on message headers**를 선택합니다.
+2. Burp를 켠 직후 `Host` 등 기본 헤더만 있는 짧은 요청으로 첫 Repeater 탭을 만듭니다.
+
+문자 집합 설정별 결과입니다.
+
+| Character sets | A. 압축 요청 | B. 한글 평문 (위 조건에서) |
+|---|---|---|
+| UTF-8 고정 | 손상됨 | 깨짐 |
+| Recognize automatically based on message headers | 정상 | 깨짐 |
+| Display as raw bytes | 시험하지 않음 | 정상. 단, 화면에서 한글을 읽을 수 없음 |
+
+**B인지 구분하는 방법:** 글자마다 유니코드 값의 하위 1바이트만 남습니다. 예를 들어 `한글 확인`은 `5C 00 20 55 78`이 됩니다. 편집창의 Hex 보기에서 확인할 수 있습니다.
+
+**B 재현 순서**
+
+1. Burp를 새로 켭니다.
+2. 브라우저 헤더가 있는 요청으로 첫 Repeater 탭을 엽니다. 전송하지 않아도 됩니다.
+3. 한글이 든 평문 요청을 둘째 탭으로 열고 두 번 전송합니다. 두 번째 전송부터 깨집니다.
+
+긴 헤더 줄이 원인으로 보이지만 추정이며, Burp 내부의 정확한 원인은 확인하지 못했습니다. Pretty 대신 Raw 보기로 바꿔도 해결되지 않습니다.
+
+### 설치·로드
+
 | 증상 | 확인할 것 |
 |---|---|
 | Add 시 `ImportError: No module named burp` | Extension type을 Python으로 선택했는지, Jython 경로가 설정됐는지 |
 | Jython 관련 에러 / 로드 실패 | installer JAR이 아닌 **standalone** JAR인지, 경로에 한글·공백이 없는지 |
+
+### 디코딩·재압축
+
+| 증상 | 확인할 것 |
+|---|---|
 | `Zlib Decoded` 탭이 안 보임 | prefix가 `SCAN_LIMIT`보다 긴지, 프리셋 사전(FDICT) / raw deflate인지 |
 | 자동 디코딩이 안 됨 | Target Scope 등록 여부, `IN_SCOPE_ONLY` 값 |
 | 재전송 시 서버 오류 | prefix 내 길이 필드 → `adjust_prefix()` 구현. `X-Zlib-Decoder` 헤더를 지우지 않았는지 |
 | 같은 요청이 두 번 처리됨 | 비슷한 기능의 다른 익스텐션(Pentagrid zlib-body 등)이 동시에 켜져 있는지 |
+| 탭이 편집되지 않음 | 평문이 바이너리로 판정된 경우. 배너 문구 확인. 꼭 수정해야 하면 Hex 편집 후 직접 재압축 |
+| 두 번째 전송부터 실패하거나 한글이 깨짐 | [한글 깨짐·압축 손상](#burp-repeater-주의-사항-한글-깨짐압축-손상) 참고 |
+| 첫 전송 전부터 화면의 한글이 깨져 보임 | **Settings → User interface → Message editor → Character sets** 설정 확인 |
+
+### 경고 메시지
+
+Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐션은 계속 동작합니다.
+
+| 경고 | 확인할 것 |
+|---|---|
 | `marker invalid ... cache miss` 경고 | Burp 재시작 또는 캐시 만료. Proxy에서 요청을 새로 받아 Repeater로 보내기. 자주 겪으면 `INLINE_LIMIT`을 늘릴 것 |
 | `marker invalid ... checksum mismatch` 경고 | 마커 헤더 값이 수정됨. Intruder 페이로드 위치에 마커가 포함되지 않았는지 확인 |
-| 탭이 편집되지 않음 | 평문이 바이너리로 판정된 경우. 배너 문구 확인. 꼭 수정해야 하면 Hex 편집 후 직접 재압축 |
 | `헤더 없이 평문 바디가 전송됨` 경고 | 디코딩했던 엔드포인트로 마커 없는 평문이 나감. `X-Zlib-Decoder` 헤더를 지웠는지 확인. 의도한 전송이면 무시해도 됨 |
-| `압축을 풀 수 없는 바이너리 바디` 경고 | 압축 스트림이 손상된 채 전송됐을 가능성이 높음. 아래 [Burp Repeater 주의 사항](#burp-repeater-주의-사항) 참고 |
-| Repeater에서 `Zlib Decoded` 탭이 사라지거나, 두 번째 전송부터 서버가 압축을 풀지 못함 | Burp 문자 집합을 UTF-8로 고정했을 때 발생. 아래 [Burp Repeater 주의 사항](#burp-repeater-주의-사항) 참고 |
-| Repeater에서 같은 평문 요청을 두 번째 보낼 때 한글이 깨짐 | Burp 자체 문제. 아래 [Burp Repeater 주의 사항](#burp-repeater-주의-사항) 참고 |
-| 화면에서만 한글이 깨져 보임 | Burp **Settings → User interface → Message editor → Character sets** 설정 확인 |
-
-### Burp Repeater 주의 사항
-
-Burp Community 2026.12.4(Windows)에서 확인했습니다. 두 가지 모두 **익스텐션을 하나도 로드하지 않은 Burp에서도 재현**되며, 이 익스텐션에서 고칠 수 없습니다.
-
-**1. 압축된 원본 요청이 첫 전송 뒤 손상됨**
-
-- 조건: 문자 집합을 UTF-8로 고정하고, 압축된 요청을 Repeater에서 반복 전송할 때. 두 번째 전송부터 손상된 본문이 나가고 `Zlib Decoded` 탭이 사라집니다.
-- 해결: **Settings → User interface → Message editor → Character sets**를 **Recognize automatically based on message headers**로 바꿉니다. 또는 `Zlib Decoded` 탭을 연 채로 전송합니다.
-
-**2. 평문 요청의 한글이 두 번째 전송부터 깨짐**
-
-- 조건: Burp를 켠 뒤 처음 연 Repeater 탭이 `User-Agent`, `Cookie` 같은 브라우저 헤더나 `X-Zlib-Decoder` 헤더가 있는 요청이면, 이후 탭에서 발생합니다. 문자 집합을 자동 인식으로 바꿔도 같습니다. Burp 내부의 정확한 원인은 확인하지 못했습니다.
-- 우회: Burp를 켠 직후 `Host` 등 기본 헤더만 있는 짧은 요청으로 첫 Repeater 탭을 만들어 둡니다. 이 상태에서는 한글을 수정한 재압축 전송이 3번 모두 정상이었습니다.
-- 반복 전송할 때는 편집창의 한글이 그대로인지 확인하세요.
+| `압축을 풀 수 없는 바이너리 바디가 ...` | 압축 스트림이 손상된 채 전송됐을 가능성이 높음. [한글 깨짐·압축 손상](#burp-repeater-주의-사항-한글-깨짐압축-손상)의 A 확인 |
 
 ---
 
