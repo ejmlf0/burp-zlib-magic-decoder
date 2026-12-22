@@ -139,7 +139,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
         private final byte[] body;
         private final boolean form;
         private int pos;
-        private int noPercent;      // 여기까지는 바이너리를 퍼센트 인코딩한 구간이 아님
+        private int noPercent;      // 여기까지는 압축 데이터를 퍼센트 인코딩한 구간이 아님
 
         /** @param form 폼 바디인지. 폼에서는 + / = 를 이스케이프해서 다시 감싼다 */
         Scanner(byte[] body, boolean form) {
@@ -158,6 +158,9 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
                 Token t = pos < noPercent ? null : percentToken(body, pos);
                 if (t != null && t.codec == null) {
                     noPercent = t.end;
+                    if (t.end > pos) {
+                        continue;       // 여기서 시작하는 구간인지 다시 본다
+                    }
                     t = null;
                 }
                 if (t == null) {
@@ -188,12 +191,20 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
             pos = t.end;
         }
 
+        /** 퍼센트 인코딩으로 풀리지 않은 구간이면, 그 안의 Base64 / HEX 를 찾도록 처음으로 되돌린다. */
+        void lookInside(Token t) {
+            if (t.codec.kind == Kind.PERCENT) {
+                pos = t.start;
+                noPercent = t.end;
+            }
+        }
+
         /** 감싼 데이터의 일부가 아닌 글자나 이스케이프의 길이. 데이터가 시작할 수 있는 위치면 0 */
         private int skip() {
             int c = Bytes.u8(body, pos);
             if (c == '%') {
                 int v = hex(body, pos + 1, 2);
-                return v < 0 ? 1 : isB64(v) || isBinary(v) ? 0 : 3;
+                return v < 0 ? 1 : isB64(v) || pos >= noPercent ? 0 : 3;
             }
             if (c != '\\') {
                 return isB64(c) ? 0 : 1;

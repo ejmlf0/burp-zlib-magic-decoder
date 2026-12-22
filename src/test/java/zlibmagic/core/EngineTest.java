@@ -446,6 +446,32 @@ class EngineTest {
         }
     }
 
+    /** 폼 값 안의 JSON 에 한글이 있으면 값 전체가 바이너리를 퍼센트 인코딩한 것처럼 보인다. */
+    @Test
+    void formJsonWithKoreanBeforeWrappedData() {
+        for (byte[] c : List.of(zlib(TEXT), gzip(TEXT), deflate(TEXT, true))) {
+            for (String data : List.of(b64(c), java.util.HexFormat.of().formatHex(c))) {
+                String json = "{\"이름\":\"홍길동\",\"d\":\"" + data + "\",\"메모\":\"끝\"}";
+                byte[] body = b("a=1&p=" + java.net.URLEncoder.encode(json, StandardCharsets.UTF_8) + "&z=2");
+                assertEquals(List.of(TEXT), plains(body, FORM));
+                String out = java.net.URLDecoder.decode(new String(tab(body, FORM, 0, EDIT), StandardCharsets.UTF_8),
+                        StandardCharsets.UTF_8);
+                assertTrue(out.startsWith("a=1&p={\"이름\":\"홍길동\",\"d\":\"")
+                        && out.endsWith("\",\"메모\":\"끝\"}&z=2"), out);
+            }
+        }
+    }
+
+    /** 첫 바이트가 %22 처럼 Base64 에도 바이너리에도 없는 글자여도 데이터의 시작이다. */
+    @Test
+    void percentEncodedDataMayStartWithSymbol() {
+        byte[] body = Bytes.concat(b("d="), new TextCodec(TextCodec.Kind.PERCENT, false, false, false, false, false, 0,
+                0, false).encode(Bytes.concat(b("\"#"), u32(zlib(TEXT).length), zlib(TEXT))));
+        Segment s = engine.find(body, null, FORM).get(0);
+        assertEquals(TEXT, new String(s.plain(), StandardCharsets.UTF_8));
+        assertArrayEquals(Bytes.concat(b("\"#"), u32(zlib(TEXT).length)), s.prefix());
+    }
+
     @Test
     void wholeBodyMayBeQuotedOrEndWithNewline() {
         for (String[] t : List.of(new String[]{"\"", "\""}, new String[]{"", "\r\n"})) {

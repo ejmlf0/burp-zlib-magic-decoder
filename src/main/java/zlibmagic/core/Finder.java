@@ -67,6 +67,9 @@ public final class Finder {
                 t = first;
                 scanner.resumeAfter(first);
             }
+            if (streams.isEmpty()) {
+                scanner.lookInside(t);
+            }
             add(out, t.start(), t.end(), t.codec(), t.bytes(), streams);
             addCut(cut, t.start(), t.end(), t.codec(), t.bytes(), budget);
             for (Stream s : streams) {
