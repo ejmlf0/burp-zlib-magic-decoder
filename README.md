@@ -1,8 +1,34 @@
 # Zlib Magic Decoder (Burp Suite / Jython)
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Burp Suite Community 2026.12.4](https://img.shields.io/badge/Burp_Suite-2026.12.4_tested-orange.svg)
+![Jython 2.7](https://img.shields.io/badge/Jython-2.7-blue.svg)
+
 HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플리케이션을 Burp에서 평문으로 보고, 수정하고, 다시 압축해서 보낼 수 있게 해 주는 Burp Suite 익스텐션입니다.
 
 특정 솔루션에 맞춘 하드코딩은 없습니다. 바디 앞부분에서 압축 시그니처를 찾고, 실제로 끝까지 풀리는지 검증한 뒤에 처리합니다. 압축 스트림 앞에 비압축 헤더(prefix)가 붙는 프로토콜에도 그대로 쓸 수 있습니다.
+
+![Zlib Decoded 탭에서 압축된 요청과 응답을 평문으로 본 화면](docs/images/02_zlib_decoded_tab.png)
+
+[설치](#설치) · [사용법](#사용법) · [직접 해보기](#직접-해보기) · [트러블슈팅](#트러블슈팅) · [변경 기록](CHANGELOG.md)
+
+---
+
+## 화면
+
+아래 화면은 모두 [예제 서버](examples/zlib_test_server.py)와 주고받은 테스트 데이터입니다.
+
+**압축된 원본 요청.** 이 상태로는 내용을 읽거나 고칠 수 없습니다. 같은 요청을 `Zlib Decoded` 탭으로 본 것이 맨 위 화면입니다.
+
+![압축된 원본 요청](docs/images/01_raw_compressed.png)
+
+**Proxy 자동 디코딩.** HTTP history의 Edited request에 평문과 재압축용 `X-Zlib-Decoder` 헤더가 남습니다.
+
+![HTTP history에서 자동으로 풀린 요청](docs/images/03_history_edited.png)
+
+**Repeater에서 수정 후 전송.** `amount`를 777로 바꿔 보내면 자동으로 재압축되고, 서버는 777을 받습니다.
+
+![Repeater에서 값을 수정해 전송한 화면](docs/images/04_repeater_edited.png)
 
 ---
 
@@ -71,6 +97,8 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 [Zlib Magic Decoder] loaded. auto-proxy-req=True, tool-resp=True, scope-only=True, scan=2048, inline<=1024
 ```
 
+![Extensions의 Output 탭에 로드 로그가 나온 화면](docs/images/05_extension_loaded.png)
+
 > 설정 상수를 바꾼 뒤에는 Installed 목록에서 체크박스를 껐다 켜면(또는 Ctrl+클릭) 다시 로드됩니다.
 
 ### 4. 타깃을 Scope에 추가
@@ -122,6 +150,28 @@ X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; id=9f0c2e7d4b1a6c83; crc=5e6f7a8b         
 
 - Repeater / Intruder / Scanner의 응답 바디를 평문으로 바꿉니다. Intruder grep이나 Scanner 탐지가 평문 기준으로 동작합니다.
 - **Proxy 응답은 변경하지 않습니다.** 브라우저나 전용 런타임이 평문 응답을 받으면 깨지기 때문입니다. Proxy 응답은 `Zlib Decoded` 탭으로 보세요.
+
+---
+
+## 직접 해보기
+
+테스트할 대상이 없어도 [`examples/zlib_test_server.py`](examples/zlib_test_server.py)로 동작을 확인할 수 있습니다. Python 3만 있으면 되고, 서버는 `127.0.0.1`에만 열립니다.
+
+1. 익스텐션을 로드하고 **Target → Scope**에 `http://127.0.0.1:9000`을 추가합니다. Proxy의 Intercept는 끕니다.
+2. 예제 서버를 실행합니다. Burp 프록시 포트가 8080이 아니면 `--proxy 포트번호`를 붙입니다.
+
+```
+python examples/zlib_test_server.py
+```
+
+3. 압축 요청 2건이 Burp를 거쳐 전송되고, 서버에 도착한 바디를 판정합니다. 둘 다 `[통과]`면 정상입니다.
+
+```
+[통과] /zlib  디코딩 후 재압축되어 도착, 평문 동일
+[통과] /gzip  디코딩 후 재압축되어 도착, 평문 동일
+```
+
+4. HTTP history의 Edited request를 Repeater로 보내 `amount`를 바꾸고 전송하면 `수정한 평문이 재압축되어 도착`이 나옵니다.
 
 ---
 
@@ -222,6 +272,7 @@ Repeater에서 **같은 탭으로 두 번 이상 전송할 때** 생기는 문�
 | 같은 요청이 두 번 처리됨 | 비슷한 기능의 다른 익스텐션(Pentagrid zlib-body 등)이 동시에 켜져 있는지 |
 | 탭이 편집되지 않음 | 평문이 바이너리로 판정된 경우. 배너 문구 확인. 꼭 수정해야 하면 Hex 편집 후 직접 재압축 |
 | 두 번째 전송부터 실패하거나 한글이 깨짐 | [한글 깨짐·압축 손상](#burp-repeater-주의-사항-한글-깨짐압축-손상) 참고 |
+| 한글이 □로 보임 | 글꼴에 한글이 없는 경우. **Settings → User interface → Message editor**에서 글꼴을 `DialogInput` 등 한글이 있는 것으로 변경 |
 | 첫 전송 전부터 화면의 한글이 깨져 보임 | **Settings → User interface → Message editor → Character sets** 설정 확인 |
 
 ### 경고 메시지
