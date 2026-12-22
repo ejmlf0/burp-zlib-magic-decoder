@@ -89,7 +89,7 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 [Zlib Magic Decoder] 2.0.0 로드됨. 설정: Settings > Extensions > Zlib Magic Decoder
 ```
 
-### 4. 타깃을### 3. 타깃을 Scope에 추가
+### 3. 타깃을 Scope에 추가
 
 기본 설정이 `Scope 대상만 자동 처리`이므로 **Target → Scope**에 대상 호스트를 넣어야 자동 디코딩이 동작합니다. 메시지 에디터 탭은 스코프와 상관없이 항상 동작합니다.
 
