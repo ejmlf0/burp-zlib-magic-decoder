@@ -504,6 +504,38 @@ class EngineTest {
         }
     }
 
+    @Test
+    void byteArraysAndSeparatedHex() {
+        List<Function<byte[], String>> forms = List.of(
+                v -> "{\"n\":[1,2,3],\"d\":" + Arrays.toString(v) + ",\"이름\":\"홍\"}",
+                v -> "{\"d\":" + Arrays.toString(v).replace(" ", "") + "}",
+                v -> {
+                    List<Integer> u = new ArrayList<>();
+                    for (byte x : v) {
+                        u.add(x & 0xFF);
+                    }
+                    return "{\"type\":\"Buffer\",\"data\":" + u.toString().replace(" ", "") + "}";
+                },
+                v -> "{\"d\":\"" + java.util.HexFormat.ofDelimiter(":").formatHex(v) + "\"}",
+                v -> "<d>" + java.util.HexFormat.ofDelimiter(" ").withUpperCase().formatHex(v) + "</d>",
+                v -> "d=" + java.util.HexFormat.ofDelimiter("-").formatHex(v));
+        for (byte[] c : List.of(zlib(TEXT), gzip(TEXT), deflate(TEXT, true))) {
+            for (Function<byte[], String> form : forms) {
+                byte[] body = b(form.apply(c));
+                String name = form.apply(Arrays.copyOf(c, 8));
+                assertEquals(List.of(TEXT), plains(body, null), name);
+                Segment s = engine.find(body, null, null).get(0);
+                assertEquals(s.codec(), TextCodec.of(s.codec().id()), name);
+                byte[] want = b(form.apply(Codec.compress(b(EDIT), s.stream().params())));
+                assertArrayEquals(want, tab(body, null, 0, EDIT), name);
+            }
+        }
+        // 바이트 배열이 아닌 숫자 목록
+        for (String v : List.of("[1,2,3,4,5,6,7,8,300]", "[-1,200,1,1,1,1,1,1,1]", "[1,2,3,4,5,6,7,8,", "[1, 2,3,4,5,6,7,8,9]")) {
+            assertEquals(List.of(), plains(b(v), null), v);
+        }
+    }
+
     /** 넥사크로 SSV 는 제어문자(RS, US, ETX)로 값을 나누지만 텍스트다. */
     @Test
     void nexacroSsvIsText() {

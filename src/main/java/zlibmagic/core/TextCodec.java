@@ -17,16 +17,36 @@ import java.util.List;
  * @param lineLen  Base64 한 줄 길이. 줄바꿈이 없으면 0
  * @param newline  줄바꿈 표기. 0 없음, 1 CRLF, 2 LF, 3 이스케이프된 \r\n, 4 이스케이프된 \n
  * @param trailing 마지막 줄 뒤에도 줄바꿈이 있는지
+ * @param sep      HEX 의 바이트 사이 구분자(: - 공백). 없으면 0. ARRAY 는 쉼표 뒤에 공백이 있으면 공백, 없으면 0
+ * @param signed   ARRAY 에서 0x80 이상을 음수로 쓰는지 (자바 byte)
  */
 record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolean lower, boolean plus,
-                 int lineLen, int newline, boolean trailing) {
+                 int lineLen, int newline, boolean trailing, char sep, boolean signed) {
 
-    enum Kind {BASE64, HEX, PERCENT}
+    /** ARRAY 는 [31, -117, 8] 처럼 숫자로 늘어놓은 바이트 배열에서 대괄호를 뺀 안쪽 */
+    enum Kind {BASE64, HEX, PERCENT, ARRAY}
 
     private static final String[] NEWLINES = {"", "\r\n", "\n", "\\r\\n", "\\n"};
     private static final int MIN_TOKEN = 12;
     private static final int MIN_LINE = 60;
     private static final int MAX_ESCAPE = 3;
+    private static final int MIN_ITEMS = 8;
+    private static final String KINDS = "bhpa";
+    private static final String SEPS = ":- ";
+    private static final String SEP_FLAGS = "cmw";
+
+    TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolean lower, boolean plus,
+              int lineLen, int newline, boolean trailing) {
+        this(kind, urlSafe, padding, escape, lower, plus, lineLen, newline, trailing, (char) 0, false);
+    }
+
+    private static TextCodec hex(boolean lower, char sep) {
+        return new TextCodec(Kind.HEX, false, false, 0, lower, false, 0, 0, false, sep, false);
+    }
+
+    private static TextCodec array(char sep, boolean signed) {
+        return new TextCodec(Kind.ARRAY, false, false, 0, false, false, 0, 0, false, sep, signed);
+    }
 
     /** 바디 안에서 감싼 데이터로 보이는 구간. bytes 는 감싼 것을 벗긴 내용. 감싼 데이터가 아니면 codec 이 null */
     record Token(int start, int end, TextCodec codec, byte[] bytes) {
@@ -35,6 +55,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
     String describe() {
         return switch (kind) {
             case HEX -> "hex";
+            case ARRAY -> "bytes";
             case PERCENT -> "url" + "+url".repeat(escape - 1);
             case BASE64 -> "url+".repeat(escape) + (urlSafe ? "base64url" : "base64");
         };
@@ -42,13 +63,15 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
 
     // ---------- 마커에 넣는 표기 ----------
     String id() {
-        return "bhp".charAt(kind.ordinal()) + (urlSafe ? "u" : "") + (padding ? "d" : "")
-                + "e".repeat(kind == Kind.PERCENT ? escape - 1 : escape) + (lower ? "l" : "") + (plus ? "s" : "") + (trailing ? "t" : "")
+        return KINDS.charAt(kind.ordinal()) + (urlSafe ? "u" : "") + (padding ? "d" : "")
+                + "e".repeat(kind == Kind.PERCENT ? escape - 1 : escape) + (lower ? "l" : "")
+                + (plus ? "s" : "") + (trailing ? "t" : "") + (signed ? "g" : "")
+                + (sep == 0 ? "" : SEP_FLAGS.charAt(SEPS.indexOf(sep)))
                 + (newline > 0 ? newline + "." + lineLen : "");
     }
 
     static TextCodec of(String id) {
-        int kind = id.isEmpty() ? -1 : "bhp".indexOf(id.charAt(0));
+        int kind = id.isEmpty() ? -1 : KINDS.indexOf(id.charAt(0));
         if (kind < 0) {
             throw new IllegalArgumentException("unknown enc=" + id);
         }
@@ -70,8 +93,14 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
         if (escape > MAX_ESCAPE) {
             throw new IllegalArgumentException("bad enc=" + id);
         }
+        char sep = 0;
+        for (int i = 0; i < SEPS.length(); i++) {
+            if (flags.indexOf(SEP_FLAGS.charAt(i)) >= 0) {
+                sep = SEPS.charAt(i);
+            }
+        }
         return new TextCodec(Kind.values()[kind], flags.contains("u"), flags.contains("d"), escape,
-                flags.contains("l"), flags.contains("s"), lineLen, newline, flags.contains("t"));
+                flags.contains("l"), flags.contains("s"), lineLen, newline, flags.contains("t"), sep, flags.contains("g"));
     }
 
     // ---------- 감싸기 ----------
@@ -80,7 +109,18 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
         switch (kind) {
             case HEX -> {
                 for (byte b : data) {
+                    if (sep != 0 && sb.length() > 0) {
+                        sb.append(sep);
+                    }
                     hex(sb, b & 0xFF);
+                }
+            }
+            case ARRAY -> {
+                for (byte b : data) {
+                    if (sb.length() > 0) {
+                        sb.append(sep == 0 ? "," : ", ");
+                    }
+                    sb.append(signed ? b : b & 0xFF);
                 }
             }
             case PERCENT -> {
@@ -156,6 +196,11 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
         /** 다음 구간. 없으면 null */
         Token next() {
             while (pos < body.length) {
+                Token list = body[pos] == '[' ? arrayToken(body, pos + 1) : separatedHexToken(body, pos);
+                if (list != null) {
+                    pos = list.end;
+                    return list;
+                }
                 int skip = skip();
                 if (skip > 0) {
                     pos += skip;
@@ -345,6 +390,66 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
                 out.toByteArray());
     }
 
+    /** 숫자로 늘어놓은 바이트 배열. start 는 [ 다음 위치. 아니면 null */
+    private static Token arrayToken(byte[] b, int start) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        boolean negative = false;
+        boolean large = false;      // 128 이상
+        boolean space = false;
+        int i = start;
+        while (true) {
+            boolean minus = i < b.length && b[i] == '-';
+            int first = minus ? ++i : i;
+            int v = 0;
+            while (i < b.length && i - first < 3 && b[i] >= '0' && b[i] <= '9') {
+                v = v * 10 + b[i++] - '0';
+            }
+            if (i == first || i == b.length || v > (minus ? 128 : 255)) {
+                return null;
+            }
+            negative |= minus;
+            large |= !minus && v > 127;
+            out.write(minus ? -v : v);
+            if (b[i] == ']') {
+                break;
+            }
+            boolean sp = i + 1 < b.length && b[i + 1] == ' ';
+            if (b[i] != ',' || (out.size() > 1 && sp != space)) {
+                return null;
+            }
+            space = sp;
+            i += sp ? 2 : 1;
+        }
+        if (out.size() < MIN_ITEMS || (negative && large)) {
+            return null;
+        }
+        return new Token(start, i, array(space ? ' ' : 0, negative), out.toByteArray());
+    }
+
+    /** 1f:8b:08 처럼 바이트 사이에 구분자가 있는 HEX. 아니면 null */
+    private static Token separatedHexToken(byte[] b, int start) {
+        if (hex(b, start, 2) < 0 || start + 2 >= b.length || SEPS.indexOf(b[start + 2]) < 0) {
+            return null;
+        }
+        char sep = (char) b[start + 2];
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        boolean lower = false;
+        int end = start;
+        for (int i = start; ; i += 3) {
+            int v = hex(b, i, 2);
+            if (v < 0 || (i + 2 < b.length && isAlnum(Bytes.u8(b, i + 2)))) {
+                break;
+            }
+            out.write(v);
+            lower |= hasLowerHex(b, i, 2);
+            end = i + 2;
+            if (end >= b.length || b[end] != sep) {
+                break;
+            }
+        }
+        return out.size() < MIN_ITEMS ? null : new Token(start, end, hex(lower, sep), out.toByteArray());
+    }
+
     /** Base64 또는 HEX 구간. 해석할 수 없으면 codec 이 null 이고 end 까지 건너뛰면 된다. */
     private static Token base64Token(byte[] b, int start, boolean form, boolean join) {
         StringBuilder sb = new StringBuilder();
@@ -421,7 +526,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
                 raw[k] = (byte) Integer.parseInt(s, 2 * k, 2 * k + 2, 16);
             }
             boolean lc = s.chars().anyMatch(c -> c >= 'a' && c <= 'f');
-            return new Token(start, i, new TextCodec(Kind.HEX, false, false, 0, lc, false, 0, 0, false), raw);
+            return new Token(start, i, hex(lc, (char) 0), raw);
         }
         boolean std = s.indexOf('+') >= 0 || s.indexOf('/') >= 0;
         boolean url = s.indexOf('-') >= 0 || s.indexOf('_') >= 0;
