@@ -22,11 +22,13 @@ Zlib Magic Decoder (Burp Suite / Jython 2.7)
 
 마커 헤더 (v2)
   X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; ce=gzip; pre=<b64>; suf=<b64>; crc=xxxxxxxx
-  X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; id=<16hex>; crc=xxxxxxxx
+  X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; win=4; orig=<16hex>; id=<16hex>; crc=xxxxxxxx
     - prefix/suffix 가 INLINE_LIMIT 이하이면 헤더에 인라인(Burp 재시작·저장 탭에도 안전)
     - 초과하면 내부 LRU 캐시 ID 만 기록 (헤더 크기 고정)
     - ce : 디코딩하면서 제거한 Content-Encoding 값 (재압축 시 복원)
-    - crc: 위 필드들의 CRC32. 깨지면 재압축하지 않고 경고만 남김
+    - win: zlib 윈도우 크기(CINFO). 32KB(7) 보다 작을 때만 기록
+    - orig: 원본 압축 스트림의 캐시 ID. 평문이 그대로면 재압축하지 않고 원본을 전송
+    - crc: 위 필드들의 CRC32. 없거나 깨지면 재압축하지 않고 경고만 남김
 """
 
 from burp import IBurpExtender, IHttpListener, IProxyListener
@@ -35,7 +37,9 @@ from burp import IMessageEditorTabFactory, IMessageEditorTab
 from java.io import ByteArrayOutputStream
 from java.util import Arrays, UUID
 from java.util.zip import Inflater, Deflater, GZIPOutputStream, CRC32
+from java.lang import Exception as JException
 from java.lang import String as JString
+from java.security import MessageDigest
 from javax.swing import JPanel, JLabel, BorderFactory
 from java.awt import BorderLayout, Color
 from collections import OrderedDict
@@ -61,6 +65,7 @@ VERBOSE = False
 MARKER = "X-Zlib-Decoder"           # 디코딩된 메시지에 붙는 마커 헤더 (서버로는 안 나감)
 INLINE_LIMIT = 1024                 # prefix+suffix Base64 합계가 이 이하면 헤더에 인라인, 초과하면 캐시 ID
 CACHE_MAX = 1000                    # 캐시 최대 건수 (LRU)
+ORIG_CACHE_BYTES = 64 * 1024 * 1024 # 원본 압축 스트림 캐시의 최대 합계 크기 (LRU)
 
 BINARY_RATIO = 0.05                 # 제어문자 비율이 이 이상이면 바이너리로 판정
 BINARY_SAMPLE = 4096                # 판정에 쓰는 앞부분 바이트 수
@@ -89,6 +94,9 @@ def adjust_prefix(prefix, compressed, plain, fmt, is_request):
 # ============================================================
 EMPTY = jarray.zeros(0, 'b')
 
+# Jython 의 except Exception 은 Java 예외(DataFormatException 등)를 잡지 못한다.
+ERRORS = (Exception, JException)
+
 
 def concat(*parts):
     bos = ByteArrayOutputStream()
@@ -114,6 +122,10 @@ def crc_hex(s):
     return "%08x" % c.getValue()
 
 
+def sha256(data):
+    return MessageDigest.getInstance("SHA-256").digest(data)
+
+
 def is_binary(data):
     """NUL 이 있거나, 출력 불가 제어문자(탭/개행 제외) 비율이 BINARY_RATIO 이상이면 바이너리.
     0x80 이상 바이트는 UTF-8 / EUC-KR / CP949 한글일 수 있으므로 텍스트로 취급."""
@@ -133,9 +145,10 @@ def is_binary(data):
 
 
 class Decoded(object):
-    __slots__ = ("prefix", "plain", "suffix", "fmt", "level", "offset", "clen", "binary")
+    __slots__ = ("prefix", "plain", "suffix", "fmt", "level", "offset", "clen", "binary",
+                 "win", "stream")
 
-    def __init__(self, prefix, plain, suffix, fmt, level, offset, clen):
+    def __init__(self, prefix, plain, suffix, fmt, level, offset, clen, win, stream):
         self.prefix = prefix
         self.plain = plain
         self.suffix = suffix
@@ -144,6 +157,8 @@ class Decoded(object):
         self.offset = offset    # 바디 내 스트림 시작 위치
         self.clen = clen        # 원본 압축 스트림 길이
         self.binary = is_binary(plain)
+        self.win = win          # zlib CINFO (7 = 32KB). gzip 은 7
+        self.stream = stream    # 원본 압축 스트림
 
 
 # zlib FLG 상위 2비트(FLEVEL) -> Deflater 레벨 (헤더 바이트가 원본과 같게 나오도록)
@@ -171,7 +186,7 @@ def _inflate(data, off, nowrap):
                     return None
         consumed = avail - inf.getRemaining()
         return bos.toByteArray(), consumed
-    except Exception:
+    except ERRORS:
         return None
     finally:
         inf.end()
@@ -219,7 +234,7 @@ def _try_gzip(data, i):
             pos += 1
         if flg & 0x02:      # FHCRC
             pos += 2
-    except Exception:
+    except ERRORS:
         return None
     if pos >= n:
         return None
@@ -239,8 +254,22 @@ def _try_gzip(data, i):
     return plain, (end + 8) - i, "gzip", 6
 
 
+# 파일 내부의 압축 스트림은 풀지 않는다. 풀면 파일이 깨지고, 다시 압축하면
+# 파일 안의 길이/CRC 필드와 맞지 않게 된다.
+FILE_SIGNATURES = (u"\x89PNG\r\n\x1a\n", u"%PDF-")
+
+
+def in_file(prefix):
+    s = JString(prefix, "ISO-8859-1")
+    for sig in FILE_SIGNATURES:
+        if s.contains(sig):
+            return True
+    return False
+
+
 def decode_body(body):
-    """바디에서 첫 번째 유효 압축 스트림을 찾아 Decoded 반환, 없으면 None"""
+    """바디에서 첫 번째 유효 압축 스트림을 찾아 Decoded 반환, 없으면 None.
+    스트림이 PNG/PDF 파일 안에 있으면 None"""
     if body is None or len(body) < MIN_STREAM_LEN:
         return None
     end = min(len(body), SCAN_LIMIT)
@@ -254,12 +283,51 @@ def decode_body(body):
         if r is not None:
             plain, clen, fmt, level = r
             prefix = Arrays.copyOfRange(body, 0, i)
+            if in_file(prefix):
+                return None
             suffix = Arrays.copyOfRange(body, i + clen, len(body))
-            return Decoded(prefix, plain, suffix, fmt, level, i, clen)
+            win = b >> 4 if fmt == "zlib" else 7
+            return Decoded(prefix, plain, suffix, fmt, level, i, clen, win,
+                           Arrays.copyOfRange(body, i, i + clen))
     return None
 
 
-def compress(plain, fmt, level):
+def _deflate(plain, level, win):
+    """zlib 압축. java.util.zip.Deflater 는 32KB 윈도우만 지원하므로, 원본 윈도우가 더 작으면
+    윈도우 크기마다 FULL_FLUSH 로 사전을 비워 참조 거리를 제한하고 헤더의 CINFO 를 맞춘다."""
+    d = Deflater(level, False)
+    try:
+        bos = ByteArrayOutputStream()
+        buf = jarray.zeros(65536, 'b')
+        n, pos = len(plain), 0
+        if win < 7:
+            step = 1 << (win + 8)
+            while n - pos > step:
+                d.setInput(plain, pos, step)
+                pos += step
+                while True:
+                    k = d.deflate(buf, 0, len(buf), Deflater.FULL_FLUSH)
+                    bos.write(buf, 0, k)
+                    if k < len(buf):
+                        break
+        d.setInput(plain, pos, n - pos)
+        d.finish()
+        while not d.finished():
+            k = d.deflate(buf)
+            bos.write(buf, 0, k)
+        out = bos.toByteArray()
+    finally:
+        d.end()
+    if win < 7:
+        cmf = (win << 4) | 8
+        flg = u8(out, 1) & 0xC0
+        flg += (31 - ((cmf << 8) | flg) % 31) % 31
+        out[0] = cmf
+        out[1] = flg - 256 if flg > 127 else flg
+    return out
+
+
+def compress(plain, fmt, level, win=7):
     if plain is None:
         plain = EMPTY
     if fmt == "gzip":
@@ -268,22 +336,11 @@ def compress(plain, fmt, level):
         g.write(plain, 0, len(plain))
         g.close()
         return bos.toByteArray()
-    d = Deflater(level, False)
-    try:
-        d.setInput(plain)
-        d.finish()
-        bos = ByteArrayOutputStream()
-        buf = jarray.zeros(65536, 'b')
-        while not d.finished():
-            k = d.deflate(buf)
-            bos.write(buf, 0, k)
-        return bos.toByteArray()
-    finally:
-        d.end()
+    return _deflate(plain, level, win)
 
 
-def rebuild_body(prefix, plain, suffix, fmt, level, is_request):
-    comp = compress(plain, fmt, level)
+def rebuild_body(prefix, plain, suffix, fmt, level, is_request, win=7):
+    comp = compress(plain, fmt, level, win)
     prefix = adjust_prefix(prefix, comp, plain, fmt, is_request)
     return concat(prefix, comp, suffix)
 
@@ -319,18 +376,25 @@ def pop_content_encoding(headers):
 
 
 class LRUCache(object):
-    def __init__(self, maxlen):
+    def __init__(self, maxlen, maxbytes=None, sizeof=None):
         self._d = OrderedDict()
         self._max = maxlen
+        self._maxbytes = maxbytes
+        self._sizeof = sizeof or (lambda v: 0)
+        self._bytes = 0
         self._lock = threading.Lock()
 
     def put(self, key, val):
+        if self._maxbytes is not None and self._sizeof(val) > self._maxbytes:
+            return      # 하나가 한도를 넘으면 저장하지 않음 (다른 항목까지 밀어내지 않도록)
         with self._lock:
             if key in self._d:
-                del self._d[key]
+                self._bytes -= self._sizeof(self._d.pop(key))
             self._d[key] = val
-            while len(self._d) > self._max:
-                self._d.popitem(last=False)
+            self._bytes += self._sizeof(val)
+            while len(self._d) > self._max or (self._maxbytes is not None and
+                                               self._bytes > self._maxbytes):
+                self._bytes -= self._sizeof(self._d.popitem(last=False)[1])
 
     def get(self, key):
         with self._lock:
@@ -358,6 +422,7 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         self._cb = callbacks
         self._h = callbacks.getHelpers()
         self._cache = LRUCache(CACHE_MAX)           # id -> (prefix, suffix)
+        self._origs = LRUCache(CACHE_MAX, ORIG_CACHE_BYTES, lambda v: len(v[0]))  # id -> (stream, sha256(plain))
         self._endpoints = LRUCache(KNOWN_ENDPOINTS_MAX)   # "host/path" -> True
         self._warned = LRUCache(KNOWN_ENDPOINTS_MAX)
         callbacks.setExtensionName(EXT_NAME)
@@ -388,30 +453,38 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         return header_index(headers, MARKER)
 
     # ---------- 마커 생성/파싱 ----------
-    def make_marker(self, d, ce):
+    def new_id(self):
+        return UUID.randomUUID().toString().replace("-", "")[:16]
+
+    def make_marker(self, d, ce, keep_original):
         b64 = lambda x: self._h.base64Encode(x) if len(x) > 0 else ""
         pre, suf = b64(d.prefix), b64(d.suffix)
         fields = [("v", "2"), ("fmt", d.fmt), ("lvl", str(d.level))]
+        if d.win < 7:
+            fields.append(("win", str(d.win)))
         if ce:
             fields.append(("ce", ce))
+        if keep_original:
+            oid = self.new_id()
+            self._origs.put(oid, (d.stream, sha256(d.plain)))
+            fields.append(("orig", oid))
         if len(pre) + len(suf) <= INLINE_LIMIT:
             fields += [("pre", pre), ("suf", suf)]
         else:
-            cid = UUID.randomUUID().toString().replace("-", "")[:16]
+            cid = self.new_id()
             self._cache.put(cid, (d.prefix, d.suffix))
             fields.append(("id", cid))
         body = "; ".join("%s=%s" % kv for kv in fields)
         return "%s: %s; crc=%s" % (MARKER, body, crc_hex(body))
 
     def parse_marker(self, header):
-        """(fmt, lvl, prefix, suffix, ce) 반환. 문제 있으면 MarkerError"""
+        """(fmt, lvl, win, prefix, suffix, ce, orig) 반환. 문제 있으면 MarkerError"""
         val = header.split(":", 1)[1].strip()
-        if "; crc=" in val:
-            body, crc = val.rsplit("; crc=", 1)
-            if crc_hex(body) != crc.strip():
-                raise MarkerError(u"checksum mismatch (헤더 값이 변조/손상됨)")
-        else:
-            body = val      # v1(구버전) 마커 호환
+        if "; crc=" not in val:
+            raise MarkerError(u"checksum missing (헤더 값이 변조/손상됨)")
+        body, crc = val.rsplit("; crc=", 1)
+        if crc_hex(body) != crc.strip():
+            raise MarkerError(u"checksum mismatch (헤더 값이 변조/손상됨)")
         kv = {}
         for part in body.split(";"):
             if "=" in part:
@@ -422,8 +495,9 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
             raise MarkerError("unknown fmt=%s" % fmt)
         try:
             lvl = int(kv.get("lvl", "6"))
+            win = int(kv.get("win", "7"))
         except ValueError:
-            raise MarkerError("bad lvl")
+            raise MarkerError("bad lvl/win")
         if "id" in kv:
             v = self._cache.get(kv["id"])
             if v is None:
@@ -432,14 +506,14 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         else:
             b64d = lambda x: self._h.base64Decode(x) if x else EMPTY
             pre, suf = b64d(kv.get("pre", "")), b64d(kv.get("suf", ""))
-        return fmt, lvl, pre, suf, kv.get("ce", "")
+        return fmt, lvl, win, pre, suf, kv.get("ce", ""), self._origs.get(kv.get("orig"))
 
     # ---------- 엔드포인트 기억 (마커 유실 경고용) ----------
     def endpoint_key(self, mi):
         try:
             u = self._h.analyzeRequest(mi).getUrl()
             return "%s://%s:%d%s" % (u.getProtocol(), u.getHost(), u.getPort(), u.getPath())
-        except Exception:
+        except ERRORS:
             return None
 
     def in_scope(self, mi):
@@ -447,7 +521,7 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
             return True
         try:
             return self._cb.isInScope(self._h.analyzeRequest(mi).getUrl())
-        except Exception:
+        except ERRORS:
             return False
 
     # ---------- Proxy: 요청을 평문으로 ----------
@@ -469,14 +543,14 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
                 self.dbg("binary plaintext, proxy auto-decode skipped")
                 return
             ce = pop_content_encoding(headers)
-            headers.append(self.make_marker(d, ce))
+            headers.append(self.make_marker(d, ce, True))
             mi.setRequest(self._h.buildHttpMessage(headers, d.plain))   # Content-Length 자동 재계산
             key = self.endpoint_key(mi)
             if key:
                 self._endpoints.put(key, True)
             self.dbg("proxy req decoded (%s, off=%d, %d -> %d bytes, ce=%s, binary=%s)"
                      % (d.fmt, d.offset, d.clen, len(d.plain), ce or "-", d.binary))
-        except Exception as e:
+        except ERRORS as e:
             self.warn(u"proxy decode error (원본 유지): %s" % e)
 
     # ---------- 모든 툴: 나갈 때 재압축 / 응답 디코딩 ----------
@@ -486,7 +560,7 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
                 self._reencode_request(toolFlag, messageInfo)
             elif DECODE_RESPONSES_IN_TOOLS and toolFlag != self._cb.TOOL_PROXY:
                 self._decode_response(messageInfo)
-        except Exception as e:
+        except ERRORS as e:
             self.warn(u"http listener error (원본 유지): %s" % e)
 
     def _reencode_request(self, toolFlag, mi):
@@ -498,15 +572,18 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
             return
         marker = headers[idx]
         del headers[idx]            # 어떤 경우든 마커는 서버로 보내지 않음
+        plain = Arrays.copyOfRange(req, off, len(req))
         try:
-            fmt, lvl, pre, suf, ce = self.parse_marker(marker)
-        except Exception as e:
+            fmt, lvl, win, pre, suf, ce, orig = self.parse_marker(marker)
+            if orig is not None and same_bytes(sha256(plain), orig[1]):
+                body = concat(pre, orig[0], suf)    # 수정하지 않았으면 원본 바이트 그대로
+            else:
+                body = rebuild_body(pre, plain, suf, fmt, lvl, True, win)
+        except ERRORS as e:
             self.warn(u"marker invalid -> 재압축 안 함, 평문 그대로 전송: %s (%s)"
                       % (e, self.endpoint_key(mi)))
-            mi.setRequest(self._h.buildHttpMessage(headers, Arrays.copyOfRange(req, off, len(req))))
+            mi.setRequest(self._h.buildHttpMessage(headers, plain))
             return
-        plain = Arrays.copyOfRange(req, off, len(req))
-        body = rebuild_body(pre, plain, suf, fmt, lvl, True)
         if ce and header_index(headers, "Content-Encoding") < 0:
             headers.append("Content-Encoding: %s" % ce)
         mi.setRequest(self._h.buildHttpMessage(headers, body))
@@ -549,7 +626,7 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         if d is None:
             return
         ce = pop_content_encoding(headers)
-        headers.append(self.make_marker(d, ce))
+        headers.append(self.make_marker(d, ce, False))
         mi.setResponse(self._h.buildHttpMessage(headers, d.plain))
         self.dbg("response decoded (%s, off=%d, ce=%s)" % (d.fmt, d.offset, ce or "-"))
 
@@ -601,7 +678,7 @@ class ZlibTab(IMessageEditorTab):
             return False
         try:
             return self._decode(content, isRequest) is not None
-        except Exception:
+        except ERRORS:
             return False
 
     def setMessage(self, content, isRequest):
@@ -635,7 +712,7 @@ class ZlibTab(IMessageEditorTab):
         if same_bytes(newplain, d.plain):    # 문자셋 왕복으로 바뀐 게 없으면 원본 그대로
             return self._msg
         headers, off = self._ext.analyze(self._msg, self._isReq)
-        body = rebuild_body(d.prefix, newplain, d.suffix, d.fmt, d.level, self._isReq)
+        body = rebuild_body(d.prefix, newplain, d.suffix, d.fmt, d.level, self._isReq, d.win)
         return self._ext._h.buildHttpMessage(headers, body)
 
     def isModified(self):
