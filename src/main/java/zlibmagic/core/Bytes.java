@@ -1,6 +1,10 @@
 package zlibmagic.core;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.StandardCharsets;
 
 /** 바이트 배열 도우미 */
 public final class Bytes {
@@ -67,5 +71,20 @@ public final class Bytes {
             }
         }
         return n > 0 && (double) ctrl / n >= BINARY_RATIO;
+    }
+
+    /**
+     * 제어문자가 없는 올바른 UTF-8 인지. 압축 데이터인지 확실하지 않을 때의 오탐 방지용이라 isBinary 보다 엄격하다.
+     *
+     * @param cut 끝이 글자 중간에서 잘렸을 수 있는지
+     */
+    static boolean isText(byte[] b, boolean cut) {
+        for (byte c : b) {
+            if (c >= 0 && c < 0x20 && c != '\t' && c != '\r' && c != '\n') {
+                return false;
+            }
+        }
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder();
+        return !decoder.decode(ByteBuffer.wrap(b), CharBuffer.allocate(b.length), !cut).isError();
     }
 }

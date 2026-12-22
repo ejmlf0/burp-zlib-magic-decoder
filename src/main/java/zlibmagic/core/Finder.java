@@ -1,8 +1,5 @@
 package zlibmagic.core;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -17,6 +14,8 @@ public final class Finder {
     }
 
     /**
+     * 끝까지 풀린 데이터가 하나도 없을 때만, 끝이 잘린 데이터를 하나 돌려준다.
+     *
      * @param encoding    Content-Encoding 헤더 값. 없으면 null
      * @param contentType Content-Type 헤더 값. 없으면 null
      */
@@ -28,6 +27,8 @@ public final class Finder {
         }
         Codec.Budget budget = new Codec.Budget(cfg.maxWasted());
         add(out, 0, body.length, null, body, Codec.scan(body, cfg, budget, warn));
+        List<Segment> cut = new ArrayList<>();
+        addCut(cut, 0, body.length, null, body, budget);
         if (out.isEmpty() && cfg.rawDeflate() && encoding != null && encoding.trim().equalsIgnoreCase("deflate")) {
             Stream s = Codec.rawDeflate(body, cfg.maxDecoded(), budget);
             if (s != null) {
@@ -35,7 +36,10 @@ public final class Finder {
             }
         }
         if (out.isEmpty() && cfg.textWrapped() && !Bytes.isBinary(body)) {
-            findWrapped(out, body, contentType, cfg, budget, warn);
+            findWrapped(out, cut, body, contentType, cfg, budget, warn);
+        }
+        if (out.isEmpty()) {
+            out = cut;
         }
         int n = out.size();
         List<Segment> numbered = new ArrayList<>(n);
@@ -46,7 +50,7 @@ public final class Finder {
         return numbered;
     }
 
-    private static void findWrapped(List<Segment> out, byte[] body, String contentType, Config cfg,
+    private static void findWrapped(List<Segment> out, List<Segment> cut, byte[] body, String contentType, Config cfg,
                                     Codec.Budget budget, Consumer<String> warn) {
         boolean form = contentType != null
                 && contentType.toLowerCase(Locale.ROOT).startsWith("application/x-www-form-urlencoded");
@@ -54,6 +58,7 @@ public final class Finder {
         TextCodec.Scanner scanner = new TextCodec.Scanner(body, form);
         TextCodec.Token t;
         while (out.size() < MAX_SEGMENTS && budget.left > 0 && left > 0 && (t = scanner.next()) != null) {
+            budget.cut = null;
             TextCodec.Token first = scanner.firstLine(t);
             List<Stream> streams = first == null ? List.of() : streams(first.bytes(), left, cfg, budget, warn);
             if (streams.isEmpty()) {
@@ -63,6 +68,7 @@ public final class Finder {
                 scanner.resumeAfter(first);
             }
             add(out, t.start(), t.end(), t.codec(), t.bytes(), streams);
+            addCut(cut, t.start(), t.end(), t.codec(), t.bytes(), budget);
             for (Stream s : streams) {
                 left -= s.plain().length;
             }
@@ -74,7 +80,7 @@ public final class Finder {
         List<Stream> found = Codec.scan(data, cfg, budget, warn);
         if (found.isEmpty() && cfg.rawDeflate()) {
             Stream s = Codec.rawDeflate(data, maxOut, budget);
-            if (s != null && isText(s.plain())) {
+            if (s != null && s.plain().length >= MIN_BODY && Bytes.isText(s.plain(), false)) {
                 return List.of(s);
             }
         }
@@ -90,21 +96,11 @@ public final class Finder {
         }
     }
 
-    /** 체크섬이 없는 raw deflate 를 텍스트 안에서 찾을 때의 오탐 방지: 평문이 올바른 UTF-8 텍스트여야 한다. */
-    private static boolean isText(byte[] b) {
-        if (b.length < MIN_BODY || Bytes.isBinary(b)) {
-            return false;
-        }
-        for (byte c : b) {
-            if (c >= 0 && c < 0x20 && c != '\t' && c != '\r' && c != '\n') {
-                return false;
-            }
-        }
-        try {
-            StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(b));
-            return true;
-        } catch (CharacterCodingException e) {
-            return false;
+    private static void addCut(List<Segment> cut, int start, int end, TextCodec codec, byte[] inner,
+                               Codec.Budget budget) {
+        Stream s = budget.cut;
+        if (cut.isEmpty() && s != null && !Codec.inFile(inner, 0, s)) {
+            add(cut, start, end, codec, inner, List.of(s));
         }
     }
 }

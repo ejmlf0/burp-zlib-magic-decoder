@@ -159,7 +159,7 @@ class EngineTest {
     @Test
     void leavesOtherBodiesAlone() {
         byte[] c = zlib(TEXT);
-        for (byte[] body : List.of(new byte[0], b("x^2 + hello (S 8O"), sub(c, 0, c.length - 1), sub(c, 0, 20),
+        for (byte[] body : List.of(new byte[0], b("x^2 + hello (S 8O"),
                 Bytes.concat(sub(c, 0, c.length - 4), new byte[4]))) {
             assertNull(decode(body));
             assertTrue(engine.find(body, null, null).isEmpty());
@@ -571,6 +571,64 @@ class EngineTest {
         assertArrayEquals(raw(0, 100), LengthFields.update(sample(raw(0, 100), 100, 5000), 70000, 90000, List.of(),
                 log::add));
         assertEquals(2, log.size());
+    }
+
+    // ---------- multipart / 잘린 데이터 / 한도 ----------
+    @Test
+    void multipartUploadStaysVisible() {
+        byte[] body = Bytes.concat(b("--B\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\nTOKEN\r\n"
+                + "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.gz\"\r\n\r\n"), gzip(TEXT),
+                b("\r\n--B\r\nContent-Disposition: form-data; name=\"role\"\r\n\r\nuser\r\n--B--\r\n"));
+        String type = "Multipart/Form-Data; boundary=B";
+        assertNull(engine.decode(body, null, type, KEY, true));
+        assertNull(engine.decode(body, null, type, KEY, false));
+        assertEquals(1, engine.find(body, null, type).size());
+        String out = new String(tab(body, type, 0, EDIT), StandardCharsets.ISO_8859_1);
+        assertTrue(out.contains("TOKEN") && out.endsWith("user\r\n--B--\r\n"));
+        assertEquals(EDIT, new String(engine.find(tab(body, type, 0, EDIT), null, type).get(0).plain(),
+                StandardCharsets.UTF_8));
+        cfg = cfg.withAutoDecodePartial(true);
+        assertNotNull(engine.decode(body, null, type, KEY, true));
+    }
+
+    @Test
+    void cutStreamsAreReadOnly() {
+        byte[] z = zlib(TEXT);
+        byte[] g = gzip(TEXT);
+        byte[][] bodies = {sub(z, 0, z.length - 4), sub(z, 0, z.length / 2), sub(g, 0, g.length - 8),
+                sub(g, 0, g.length / 2), Bytes.concat(raw(1, 2, 3), sub(z, 0, z.length - 9)),
+                b("{\"d\":\"" + b64(sub(z, 0, z.length / 3 * 2)) + "\"}")};
+        for (byte[] body : bodies) {
+            List<Segment> found = engine.find(body, null, null);
+            assertEquals(1, found.size());
+            assertTrue(found.get(0).cut());
+            assertArrayEquals(sub(b(TEXT), 0, found.get(0).plain().length), found.get(0).plain());
+            assertNull(decode(body));
+            boolean refused = false;
+            try {
+                tab(body, null, 0, EDIT);
+            } catch (IllegalStateException e) {
+                refused = true;
+            }
+            assertTrue(refused);
+        }
+    }
+
+    @Test
+    void completeStreamWinsOverCut() {
+        byte[] z = zlib(TEXT);
+        String json = "{\"a\":\"" + b64(sub(z, 0, z.length - 6)) + "\",\"b\":\"" + b64(z) + "\"}";
+        List<Segment> found = engine.find(b(json), null, null);
+        assertEquals(1, found.size());
+        assertFalse(found.get(0).cut());
+    }
+
+    @Test
+    void tooBigIsReportedAsSuch() {
+        byte[] body = Codec.compress(new byte[70 << 20], new Stream.Params(Format.ZLIB, 6, 7, null));
+        assertNull(decode(body));
+        assertEquals(1, warn.size());
+        assertTrue(warn.get(0).contains("64MB") && !warn.get(0).contains("가짜"), warn.get(0));
     }
 
     // ---------- 캐시 ----------

@@ -14,6 +14,7 @@ import java.util.zip.Inflater;
 /** 압축 스트림 탐색, 해제, 재압축 */
 final class Codec {
     private static final int MIN_STREAM = 8;
+    private static final int MIN_CUT = 16;
     private static final int MAX_STREAMS = 64;
     private static final int[] FLEVEL_TO_LEVEL = {1, 5, 6, 9};
     private static final byte[] DEFAULT_GZ_HEADER = {0x1F, (byte) 0x8B, 8, 0, 0, 0, 0, 0, 0, (byte) 0xFF};
@@ -26,18 +27,21 @@ final class Codec {
     private Codec() {
     }
 
-    /** 바디 하나를 탐색하면서 실패한 후보에 쓴 총량(입력 + 출력)의 한도 */
+    /** 바디 하나를 탐색하면서 실패한 후보에 쓴 총량(입력 + 출력)의 한도와, 실패한 후보에서 알게 된 것 */
     static final class Budget {
         long left;
+        boolean tooBig;     // 압축 해제 한도를 넘은 후보가 있었는지
+        Stream cut;         // 끝이 잘린 첫 후보
 
         Budget(long limit) {
             left = limit;
         }
     }
 
-    private record Inflated(byte[] plain, int consumed) {
+    private record Inflated(byte[] plain, int consumed, boolean cut) {
     }
 
+    /** 데이터가 끝날 때까지 오류가 없었으면 cut 으로 돌려준다. 그 밖의 실패는 null */
     private static Inflated inflate(byte[] data, int off, boolean nowrap, long maxOut, Budget budget) {
         Inflater inf = new Inflater(nowrap);
         try {
@@ -49,14 +53,16 @@ final class Codec {
                 out.write(buf, 0, n);
                 if (n == 0 && !inf.finished() && (inf.needsInput() || inf.needsDictionary())) {
                     budget.left -= cost(inf);
-                    return null;        // 잘린 스트림 / 프리셋 사전
+                    return inf.needsDictionary() ? null
+                            : new Inflated(out.toByteArray(), (int) inf.getBytesRead(), true);
                 }
                 if (out.size() > maxOut) {
+                    budget.tooBig = true;
                     budget.left -= cost(inf);
                     return null;
                 }
             }
-            return new Inflated(out.toByteArray(), (int) inf.getBytesRead());
+            return new Inflated(out.toByteArray(), (int) inf.getBytesRead(), false);
         } catch (DataFormatException e) {
             budget.left -= cost(inf);
             return null;
@@ -82,8 +88,16 @@ final class Codec {
         if (r == null) {
             return null;
         }
-        return new Stream(new Stream.Params(Format.ZLIB, FLEVEL_TO_LEVEL[flg >> 6], cmf >> 4, null),
-                i, r.consumed, r.plain);
+        Stream s = new Stream(new Stream.Params(Format.ZLIB, FLEVEL_TO_LEVEL[flg >> 6], cmf >> 4, null),
+                i, r.consumed, r.plain, r.cut);
+        if (!r.cut) {
+            return s;
+        }
+        // 2바이트 헤더만으로는 우연일 수 있으므로 텍스트일 때만 인정한다
+        if (budget.cut == null && r.plain.length >= MIN_CUT && Bytes.isText(r.plain, true)) {
+            budget.cut = s;
+        }
+        return null;
     }
 
     /** gzip 헤더 끝 위치. 올바르지 않으면 -1 */
@@ -126,6 +140,12 @@ final class Codec {
             }
             Inflated r = inflate(d, start, true, maxOut - plain.size(), budget);
             if (r == null || start + r.consumed + 8 > d.length) {
+                if (r != null && header == null && budget.cut == null && r.plain.length > 0) {
+                    header = Arrays.copyOfRange(d, i, start);
+                    budget.cut = new Stream(new Stream.Params(Format.GZIP, gzipLevel(header), 7, header), i,
+                            d.length - i, r.plain, true);
+                    return null;
+                }
                 break;
             }
             CRC32 crc = new CRC32();
@@ -143,7 +163,8 @@ final class Codec {
         if (header == null) {
             return null;
         }
-        return new Stream(new Stream.Params(Format.GZIP, gzipLevel(header), 7, header), i, pos - i, plain.toByteArray());
+        return new Stream(new Stream.Params(Format.GZIP, gzipLevel(header), 7, header), i, pos - i, plain.toByteArray(),
+                false);
     }
 
     private static int gzipLevel(byte[] header) {
@@ -160,10 +181,10 @@ final class Codec {
             return null;
         }
         Inflated r = inflate(d, 0, true, maxOut, budget);
-        if (r == null || r.consumed != d.length || r.plain.length == 0) {
+        if (r == null || r.cut || r.consumed != d.length || r.plain.length == 0) {
             return null;
         }
-        return new Stream(new Stream.Params(Format.DEFLATE, 6, 7, null), 0, d.length, r.plain);
+        return new Stream(new Stream.Params(Format.DEFLATE, 6, 7, null), 0, d.length, r.plain, false);
     }
 
     /**
@@ -180,7 +201,8 @@ final class Codec {
             for (int i = from; i < end && s == null; i++) {
                 if (budget.left <= 0) {
                     if (found.isEmpty() && warn != null) {
-                        warn.accept("압축 스트림 탐색 중단: 가짜 후보를 푸는 데 쓴 총량이 한도를 넘음 (offset " + i + ")");
+                        warn.accept(budget.tooBig ? tooBig(cfg)
+                                : "압축 스트림 탐색 중단: 가짜 후보를 푸는 데 쓴 총량이 한도를 넘음 (offset " + i + ")");
                     }
                     return found;
                 }
@@ -192,18 +214,34 @@ final class Codec {
                 }
             }
             if (s == null) {
+                if (found.isEmpty() && budget.tooBig && warn != null) {
+                    warn.accept(tooBig(cfg));
+                }
                 return found;
             }
-            for (byte[] sig : FILE_SIGNATURES) {
-                if (Bytes.contains(d, from, s.off(), sig)) {
-                    return found;
-                }
+            if (inFile(d, from, s)) {
+                return found;
             }
             found.add(s);
             out -= s.plain().length;
             from = s.end();
         }
         return found;
+    }
+
+    /** 스트림 앞에 PNG / PDF 파일이 시작되는지 */
+    static boolean inFile(byte[] d, int from, Stream s) {
+        for (byte[] sig : FILE_SIGNATURES) {
+            if (Bytes.contains(d, from, s.off(), sig)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String tooBig(Config cfg) {
+        return "압축을 푼 크기가 한도(" + cfg.maxDecoded() / Config.MB
+                + "MB)를 넘어 풀지 않음. 필요하면 설정의 압축 해제 한도를 늘리세요";
     }
 
     static byte[] compress(byte[] plain, Stream.Params p) {

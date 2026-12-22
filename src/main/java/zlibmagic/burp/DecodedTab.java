@@ -138,8 +138,9 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
         loading = false;
         Segment s = found.get(index);
         text.setContents(ByteArray.byteArray(edits.getOrDefault(index, s.plain())));
-        text.setEditable(editable && !s.binary());
-        banner.setText(s.binary() ? "바이너리 평문 감지 (" + s.describe()
+        text.setEditable(editable && !s.binary() && !s.cut());
+        banner.setText(s.cut() ? "끝이 잘린 압축 데이터 (" + s.describe() + "). 풀린 앞부분만 보여 주며 읽기 전용입니다."
+                : s.binary() ? "바이너리 평문 감지 (" + s.describe()
                 + "). 텍스트로 고치면 바이트가 깨질 수 있어 읽기 전용입니다." : s.describe());
         banner.setVisible(s.binary() || s.count() == 1);    // 여러 개면 목록에 같은 내용이 보인다
     }

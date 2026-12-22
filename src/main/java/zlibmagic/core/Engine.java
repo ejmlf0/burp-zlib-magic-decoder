@@ -87,7 +87,7 @@ public final class Engine {
     public Decoded decode(byte[] body, String encoding, String contentType, String endpoint, boolean request) {
         Config cfg = config.get();
         List<Segment> found = Finder.find(body, encoding, contentType, cfg, warn);
-        if (found.isEmpty()) {
+        if (found.isEmpty() || found.get(0).cut()) {
             return null;
         }
         if (request) {
@@ -96,7 +96,7 @@ public final class Engine {
             }
         }
         Segment s = found.get(0);
-        if (!s.coversBody(body) && !cfg.autoDecodePartial()) {
+        if (!s.coversBody(body, contentType) && !cfg.autoDecodePartial()) {
             if (noticed.get("partial|" + request + "|" + endpoint) == null) {
                 noticed.put("partial|" + request + "|" + endpoint, true);
                 log.accept("압축 데이터가 " + (s.count() > 1 ? s.count() + "개" : "본문 일부")
@@ -231,6 +231,9 @@ public final class Engine {
                 throw new IllegalStateException("압축 데이터 " + (index + 1) + "번을 다시 찾을 수 없음");
             }
             Segment s = found.get(index);
+            if (s.cut()) {
+                throw new IllegalStateException("끝이 잘린 압축 데이터는 고칠 수 없음");
+            }
             if (!Arrays.equals(s.plain(), e.getValue())) {
                 out = s.rebuild(out, e.getValue(), config.get(),
                         endpoint == null ? List.of() : samplesFor(endpoint, index), log);
@@ -270,7 +273,8 @@ public final class Engine {
         }
         boolean binary = Bytes.isBinary(body);
         String key = "missing|" + endpoint + "|" + tool + "|" + binary;
-        if (noticed.get(key) != null || !Finder.find(body, encoding, contentType, cfg, null).isEmpty()) {
+        if (noticed.get(key) != null
+                || Finder.find(body, encoding, contentType, cfg, null).stream().anyMatch(s -> !s.cut())) {
             return;
         }
         noticed.put(key, true);

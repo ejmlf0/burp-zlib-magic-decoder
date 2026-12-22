@@ -48,6 +48,7 @@ HTTP 바디 안에 **zlib / gzip / deflate 압축 데이터**를 실어 보내�
 | raw deflate | `Content-Encoding: deflate` 본문 전체가 한 스트림일 때. 텍스트로 감싼 데이터는 풀린 내용이 텍스트일 때만 |
 | 텍스트로 감싼 압축 | JSON, XML, 폼 값 안의 Base64(일반/URL-safe/줄바꿈), 16진수, 퍼센트 인코딩. 원본과 같은 방식으로 다시 감쌈 |
 | 여러 개의 압축 데이터 | 바디 하나에서 최대 64개까지 탭의 목록에서 골라 편집 |
+| 끝이 잘린 데이터 | 체크섬이 없거나 중간에 끊긴 zlib / gzip은 풀린 앞부분만 탭에서 읽기 전용으로 표시. zlib은 풀린 내용이 텍스트일 때만 |
 | prefix/suffix 보존 | 압축 스트림 앞뒤의 비압축 데이터를 그대로 보관했다가 재압축 시 다시 붙임 |
 | 재압축 레벨 | 원본 zlib 헤더의 FLEVEL과 윈도우 크기에 맞춰 재압축 (`78 9C`, `48 89` 같은 헤더 바이트 유지) |
 | 원본 유지 | 평문을 수정하지 않은 요청은 재압축하지 않고 원본 압축 바이트를 그대로 전송 |
@@ -71,13 +72,13 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 
 ### 1. JAR 준비
 
-[Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.0.0.jar`를 받거나 직접 빌드합니다. 빌드에는 JDK 17 이상이 필요합니다.
+[Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.0.1.jar`를 받거나 직접 빌드합니다. 빌드에는 JDK 17 이상이 필요합니다.
 
 ```
 ./gradlew jar          # Windows: gradlew.bat jar
 ```
 
-결과는 `build/libs/burp-zlib-magic-decoder-2.0.0.jar`입니다.
+결과는 `build/libs/burp-zlib-magic-decoder-2.0.1.jar`입니다.
 
 ### 2. 익스텐션 로드
 
@@ -86,10 +87,10 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 3. Output 탭에 아래 로그가 나오면 정상입니다.
 
 ```
-[Zlib Magic Decoder] 2.0.0 로드됨. 설정: Settings > Extensions > Zlib Magic Decoder
+[Zlib Magic Decoder] 2.0.1 로드됨. 설정: Settings > Extensions > Zlib Magic Decoder
 ```
 
-### 4. 타깃을### 3. 타깃을 Scope에 추가
+### 3. 타깃을 Scope에 추가
 
 기본 설정이 `Scope 대상만 자동 처리`이므로 **Target → Scope**에 대상 호스트를 넣어야 자동 디코딩이 동작합니다. 메시지 에디터 탭은 스코프와 상관없이 항상 동작합니다.
 
@@ -115,7 +116,7 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 서버 ◀──(재압축)── [HTTP 핸들러: 마커 확인 → 재압축 → 마커 제거] ◀┘
 ```
 
-- 압축 데이터 **하나가 본문의 전부일 때만** 자동으로 바꿉니다. prefix/suffix가 붙은 바디와 본문 전체가 Base64인 바디도 포함됩니다. JSON의 일부 값만 압축됐거나 압축 데이터가 여러 개면 나머지 내용이 가려지므로 그대로 두고, 탭에서 보고 고칩니다. 이런 요청도 첫 번째 데이터의 평문으로 바꾸려면 `일부만 압축된 본문도 자동 디코딩`을 켜세요.
+- 압축 데이터 **하나가 본문의 전부일 때만** 자동으로 바꿉니다. prefix/suffix가 붙은 바디와 본문 전체가 Base64인 바디도 포함됩니다. JSON의 일부 값만 압축됐거나, 압축 데이터가 여러 개거나, multipart로 압축 파일을 올리는 요청은 나머지 내용이 가려지므로 그대로 두고, 탭에서 보고 고칩니다. 이런 요청도 첫 번째 데이터의 평문으로 바꾸려면 `일부만 압축된 본문도 자동 디코딩`을 켜세요.
 - Proxy History와 Intercept에서 **평문 + `X-Zlib-Decoder` 헤더**가 보입니다.
 - 이 요청을 **Repeater / Intruder로 보내면 평문 상태에서 바로 파라미터를 수정·퍼징**할 수 있습니다. 실제 전송 직전에 자동으로 재압축됩니다.
 - 평문을 수정하지 않았으면 재압축하지 않고 **원본 압축 바이트를 그대로** 보냅니다. 원본은 내부 캐시(합계 64MB)에 두므로, Burp를 재시작했거나 캐시에서 밀려난 요청은 재압축해서 보냅니다.
@@ -293,11 +294,11 @@ Repeater에서 **같은 탭으로 두 번 이상 전송할 때** 생기는 문�
 | 증상 | 확인할 것 |
 |---|---|
 | `Zlib Decoded` 탭이 안 보임 | prefix가 `탐색 범위`보다 긴지, 프리셋 사전(FDICT)인지, `Content-Encoding: deflate` 헤더가 없는 raw deflate인지, PNG/PDF 파일 안의 스트림인지 |
-| 자동 디코딩이 안 됨 | Target Scope 등록 여부. 본문 일부만 압축됐거나 압축 데이터가 여러 개면 자동으로 바꾸지 않고 Output 탭에 한 번 알림 |
+| 자동 디코딩이 안 됨 | Target Scope 등록 여부. 본문 일부만 압축됐거나, 압축 데이터가 여러 개거나, multipart 본문이면 자동으로 바꾸지 않고 Output 탭에 한 번 알림 |
 | 텍스트로 감싼 데이터를 고친 뒤 서버 오류 | 원본만으로 표기 방식을 알 수 없으면(`+/-_=`가 하나도 없는 Base64) 일반 Base64에 `=` 패딩으로 다시 감쌈. URL-safe나 패딩 없는 형식만 받는 서버면 Raw 탭에서 직접 고칠 것 |
 | 재전송 시 서버 오류 | Output 탭의 `길이 필드 갱신` 로그 확인. 자동으로 찾지 못하는 필드는 `PrefixAdjuster` 구현. `X-Zlib-Decoder` 헤더를 지우지 않았는지 |
 | 같은 요청이 두 번 처리됨 | 1.x(Python) 버전이나 비슷한 기능의 다른 익스텐션(Pentagrid zlib-body 등)이 동시에 켜져 있는지 |
-| 탭이 편집되지 않음 | 평문이 바이너리로 판정된 경우. 배너 문구 확인. 꼭 수정해야 하면 Hex 편집 후 직접 재압축 |
+| 탭이 편집되지 않음 | 평문이 바이너리로 판정됐거나 압축 데이터의 끝이 잘린 경우. 배너 문구 확인. 바이너리를 꼭 수정해야 하면 Hex 편집 후 직접 재압축 |
 | 두 번째 전송부터 실패하거나 한글이 깨짐 | [한글 깨짐·압축 손상](#burp-repeater-주의-사항-한글-깨짐압축-손상) 참고 |
 | 한글이 □로 보임 | 글꼴에 한글이 없는 경우. **Settings → User interface → Message editor**에서 글꼴을 `DialogInput` 등 한글이 있는 것으로 변경 |
 | 첫 전송 전부터 화면의 한글이 깨져 보임 | **Settings → User interface → Message editor → Character sets** 설정 확인 |
@@ -311,6 +312,7 @@ Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐�
 | `마커가 올바르지 않아 ... cache miss` 경고 | Burp 재시작 또는 캐시 만료. Proxy에서 요청을 새로 받아 Repeater로 보내기. 자주 겪으면 `마커 인라인 한도`를 늘릴 것 |
 | `마커가 올바르지 않아 ... checksum mismatch` / `checksum missing` 경고 | 마커 헤더 값이 수정됨. Intruder 페이로드 위치에 마커가 포함되지 않았는지 확인 |
 | `압축 스트림 탐색 중단` 경고 | 가짜 후보가 많은 바디. 이 바디는 자동으로 풀지 않고 원본 그대로 보냄 |
+| `압축을 푼 크기가 한도(64MB)를 넘어` 경고 | 자동으로 풀지 않고 원본 그대로 보냄. 내용을 봐야 하면 설정의 `압축 해제 한도`를 늘릴 것 |
 | `캐시 한도보다 커서` 경고 | 압축 스트림 앞뒤 데이터가 너무 커서 자동 디코딩을 건너뜀. 필요하면 값을 늘릴 것 |
 | `헤더 없이 평문 바디가 전송됨` 경고 | 디코딩했던 엔드포인트로 마커 없는 평문이 나감. `X-Zlib-Decoder` 헤더를 지웠는지 확인. 의도한 전송이면 무시해도 됨 |
 | `압축을 풀 수 없는 바이너리 바디가 ...` | 압축 스트림이 손상된 채 전송됐을 가능성이 높음. [한글 깨짐·압축 손상](#burp-repeater-주의-사항-한글-깨짐압축-손상)의 A 확인 |
@@ -318,6 +320,12 @@ Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐�
 ---
 
 ## 동작 확인 기록
+
+### 2.0.1 (2026-12-22)
+
+- 환경: Linux, Burp Suite Community 2026.12.4, 로컬 테스트 서버
+- Proxy: gzip 파일을 올리는 multipart, 끝이 잘린 zlib / gzip, 풀면 70MB인 gzip은 바꾸지 않고 원본 바이트 그대로 도착. 동시에 보낸 요청 1,500건(절반은 수정)도 모두 정상
+- 화면: Repeater에서 끝이 잘린 zlib의 풀린 앞부분이 읽기 전용으로 표시
 
 ### 2.0.0 (2026-12-22)
 

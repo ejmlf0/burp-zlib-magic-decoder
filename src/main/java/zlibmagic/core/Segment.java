@@ -2,6 +2,7 @@ package zlibmagic.core;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.function.Consumer;
 
 /**
@@ -27,9 +28,19 @@ public record Segment(int index, int count, int start, int end, TextCodec codec,
         return Bytes.isBinary(stream.plain());
     }
 
-    /** 압축 데이터 하나로 바디 전체를 설명할 수 있는지. 아니면 자동 디코딩할 때 가려지는 내용이 있다. */
-    boolean coversBody(byte[] body) {
-        return count == 1 && (codec == null || (blank(body, 0, start) && blank(body, end, body.length)));
+    /** 끝이 잘려 앞부분만 풀렸는지. 고칠 수 없다. */
+    public boolean cut() {
+        return stream.cut();
+    }
+
+    /**
+     * 압축 데이터 하나로 바디 전체를 설명할 수 있는지. 아니면 자동 디코딩할 때 가려지는 내용이 있다.
+     * multipart 는 다른 폼 값이 함께 있으므로 항상 아니다.
+     */
+    boolean coversBody(byte[] body, String contentType) {
+        boolean multipart = contentType != null
+                && contentType.trim().toLowerCase(Locale.ROOT).startsWith("multipart/");
+        return !multipart && count == 1 && (codec == null || (blank(body, 0, start) && blank(body, end, body.length)));
     }
 
     /** 공백과 따옴표만 있는지 */

@@ -7,8 +7,9 @@ package zlibmagic.core;
  * @param off    스트림 시작 위치
  * @param len    압축된 길이
  * @param plain  압축을 푼 내용
+ * @param cut    끝이 잘려 앞부분만 풀렸는지. 다시 압축해도 원본을 되살릴 수 없으므로 보기만 한다
  */
-record Stream(Params params, int off, int len, byte[] plain) {
+record Stream(Params params, int off, int len, byte[] plain, boolean cut) {
 
     /**
      * @param level    Deflater 레벨
