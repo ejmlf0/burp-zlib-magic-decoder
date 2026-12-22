@@ -8,7 +8,7 @@ Zlib Magic Decoder 로컬 테스트 서버 (Python 3, 추가 설치 없음)
 
 실행 전에 Burp 에 익스텐션을 로드하고 Target Scope 에 http://127.0.0.1:9000 을 추가한다.
 서버는 127.0.0.1 에만 열린다. 실행하면 압축 요청 2건(/zlib, /gzip)을 Burp 를 거쳐 보내고,
-서버에 도착한 바디가 디코딩 후 재압축된 것인지 판정한다.
+서버에 도착한 바디가 올바른 압축 바디인지 판정한다.
 그 뒤에는 계속 떠 있으면서 Repeater 로 보낸 요청을 판정한다. 종료는 Ctrl+C.
 """
 import argparse, gzip, http.client, http.server, json, sys, threading, zlib
@@ -23,7 +23,7 @@ PLAIN = json.dumps({"user": "demo", "amount": 100, "currency": "KRW", "memo": "�
 
 def odd_compress(data, wbits):
     # 반복 구간을 찾지 않고(Z_HUFFMAN_ONLY) 압축해 두면, Burp 에서 다시 압축된 결과와
-    # 바이트가 달라진다. 그래서 "그냥 통과"와 "디코딩 후 재압축"을 서버에서 구분할 수 있다.
+    # 바이트가 달라진다. 그래서 "원본 그대로"와 "재압축"을 서버에서 구분할 수 있다.
     c = zlib.compressobj(6, zlib.DEFLATED, wbits, 8, zlib.Z_HUFFMAN_ONLY)
     return c.compress(data) + c.flush()
 
@@ -56,7 +56,7 @@ def judge(path, headers, body):
     except Exception as e:
         return False, "압축된 바디가 아님 (%s)" % e, None
     if body == SENT[path]:
-        return False, "보낸 바이트 그대로 도착함 (익스텐션이 처리하지 않았거나, 고치지 않은 원본을 보냄)", plain
+        return True, "원본과 같은 바이트로 도착 (수정하지 않은 요청이면 정상)", plain
     if plain == PLAIN:
         return True, "디코딩 후 재압축되어 도착, 평문 동일", plain
     return True, "수정한 평문이 재압축되어 도착", plain

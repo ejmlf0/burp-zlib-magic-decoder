@@ -40,13 +40,15 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 | 오탐 방지 | 시그니처만 보지 않고 끝까지 inflate. zlib은 Adler-32, gzip은 CRC32 검증 |
 | gzip | `1F 8B 08` + FEXTRA / FNAME / FCOMMENT / FHCRC 헤더 파싱 |
 | prefix/suffix 보존 | 압축 스트림 앞뒤의 비압축 데이터를 그대로 보관했다가 재압축 시 다시 붙임 |
-| 재압축 레벨 | 원본 zlib 헤더의 FLEVEL을 보고 같은 레벨로 재압축 (헤더 바이트 유지) |
+| 재압축 레벨 | 원본 zlib 헤더의 FLEVEL과 윈도우 크기에 맞춰 재압축 (`78 9C`, `48 89` 같은 헤더 바이트 유지) |
+| 원본 유지 | 평문을 수정하지 않은 요청은 재압축하지 않고 원본 압축 바이트를 그대로 전송 |
+| 파일 보호 | PNG / PDF 파일 안의 압축 스트림은 풀지 않음 (업로드·응답 파일 손상 방지) |
 | 메시지 에디터 탭 | `Zlib Decoded` 탭에서 평문 보기/편집. 요청 탭에서 수정하면 자동 재압축 |
 | Proxy 자동 디코딩 | Proxy 요청을 평문으로 바꿔 히스토리/인터셉트에 남김. 서버로는 재압축해서 전송 |
 | 툴 응답 디코딩 | Repeater / Intruder / Scanner 응답을 평문으로 치환 (Proxy 응답은 클라이언트 보호를 위해 미변경) |
 | 헤더 정합성 | `Content-Length`는 `buildHttpMessage`로 자동 재계산. 디코딩 시 `Content-Encoding: gzip/deflate`를 제거해 마커에 기록하고, 재압축 시 복원 |
 | 마커 크기 고정 | prefix/suffix가 작으면 헤더에 인라인, 크면(기본 1KB 초과) 내부 LRU 캐시 ID만 기록 |
-| 마커 무결성 | 마커 필드에 CRC32 체크섬. 값이 깨지면 재압축하지 않고 경고만 남김 (익스텐션은 계속 동작) |
+| 마커 무결성 | 마커 필드에 CRC32 체크섬. 체크섬이 없거나 값이 깨지면 재압축하지 않고 경고만 남김 (익스텐션은 계속 동작) |
 | 바이너리 평문 | NUL 또는 제어문자 비율 5% 이상이면 바이너리로 판정 → 탭을 읽기 전용으로 전환하고 경고 배너 표시 |
 | 마커 유실·손상 경고 | 디코딩했던 엔드포인트로 마커 없는 평문이나 압축이 풀리지 않는 바이너리 바디가 나가면 Output/Errors 탭에 경고 |
 | 안전장치 | 스코프 한정, 탐색 범위 제한, 압축 해제 최대 크기 제한(zip bomb 방지), 리스너 예외 시 원본 유지 |
@@ -129,20 +131,23 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 
 - Proxy History와 Intercept에서 **평문 + `X-Zlib-Decoder` 헤더**가 보입니다.
 - 이 요청을 **Repeater / Intruder로 보내면 평문 상태에서 바로 파라미터를 수정·퍼징**할 수 있습니다. 실제 전송 직전에 자동으로 재압축됩니다.
+- 평문을 수정하지 않았으면 재압축하지 않고 **원본 압축 바이트를 그대로** 보냅니다. 원본은 내부 캐시(합계 64MB)에 두므로, Burp를 재시작했거나 캐시에서 밀려난 요청은 재압축해서 보냅니다.
 - `X-Zlib-Decoder` 헤더에는 재압축에 필요한 정보가 들어 있습니다. **지우면 재압축이 안 되니 지우지 마세요.** 서버로는 전송되지 않습니다.
 
 ```
-X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; ce=gzip; pre=<b64>; suf=<b64>; crc=1a2b3c4d   # 인라인
-X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; id=9f0c2e7d4b1a6c83; crc=5e6f7a8b             # 캐시 ID
+X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; ce=gzip; orig=<id>; pre=<b64>; suf=<b64>; crc=1a2b3c4d   # 인라인
+X-Zlib-Decoder: v=2; fmt=zlib; lvl=6; orig=<id>; id=9f0c2e7d4b1a6c83; crc=5e6f7a8b             # 캐시 ID
 ```
 
 | 필드 | 의미 |
 |---|---|
 | `fmt` / `lvl` | 원본 압축 포맷과 재압축 레벨 |
+| `win` | zlib 윈도우 크기(CINFO). 32KB보다 작을 때만 기록 |
+| `orig` | 원본 압축 스트림의 내부 캐시 키. 평문이 그대로면 이 원본을 전송 |
 | `ce` | 디코딩하면서 제거한 `Content-Encoding` 값. 재압축할 때 다시 붙임 |
 | `pre` / `suf` | 압축 스트림 앞뒤의 비압축 바이트(Base64). 합계가 `INLINE_LIMIT` 이하일 때만 |
 | `id` | prefix/suffix가 클 때 내부 캐시 키. **Burp를 재시작하거나 캐시(기본 1,000건)에서 밀려나면 복원할 수 없습니다.** 이 경우 경고를 남기고 평문 그대로 전송하니, 저장해 둔 Repeater 탭은 Proxy에서 새로 받아 오세요 |
-| `crc` | 위 필드들의 CRC32. Intruder 등으로 헤더 값이 바뀌면 불일치 → 재압축하지 않고 경고 |
+| `crc` | 위 필드들의 CRC32. Intruder 등으로 헤더 값이 바뀌거나 이 필드가 없으면 재압축하지 않고 경고 |
 
 - 마커를 지운 채 디코딩했던 엔드포인트로 평문을 보내면 Output/Errors 탭에 경고가 한 번 찍힙니다. 요청 자체는 막지 않습니다.
 
@@ -167,9 +172,11 @@ python examples/zlib_test_server.py
 3. 압축 요청 2건이 Burp를 거쳐 전송되고, 서버에 도착한 바디를 판정합니다. 둘 다 `[통과]`면 정상입니다.
 
 ```
-[통과] /zlib  디코딩 후 재압축되어 도착, 평문 동일
-[통과] /gzip  디코딩 후 재압축되어 도착, 평문 동일
+[통과] /zlib  원본과 같은 바이트로 도착 (수정하지 않은 요청이면 정상)
+[통과] /gzip  원본과 같은 바이트로 도착 (수정하지 않은 요청이면 정상)
 ```
+
+   이 단계만으로는 익스텐션이 처리했는지 알 수 없으니, HTTP history의 Edited request에 `X-Zlib-Decoder` 헤더가 있는지 확인합니다.
 
 4. HTTP history의 Edited request를 Repeater로 보내 `amount`를 바꾸고 전송하면 `수정한 평문이 재압축되어 도착`이 나옵니다.
 
@@ -190,6 +197,7 @@ python examples/zlib_test_server.py
 | `MARKER` | `X-Zlib-Decoder` | 마커 헤더 이름 |
 | `INLINE_LIMIT` | `1024` | prefix+suffix Base64 합계가 이 이하면 헤더 인라인, 초과하면 캐시 ID |
 | `CACHE_MAX` | `1000` | prefix/suffix 캐시 최대 건수 (LRU) |
+| `ORIG_CACHE_BYTES` | `64MB` | 원본 압축 스트림 캐시의 최대 합계 크기 (LRU) |
 | `AUTO_DECODE_BINARY` | `True` | 평문이 바이너리여도 Proxy 자동 디코딩할지. `False`면 탭에서만 확인 |
 | `BINARY_RATIO` | `0.05` | 바이너리 판정 기준 (제어문자 비율) |
 | `WARN_MISSING_MARKER` | `True` | 마커 없이 평문이 나갈 때 경고 |
@@ -266,7 +274,7 @@ Repeater에서 **같은 탭으로 두 번 이상 전송할 때** 생기는 문�
 
 | 증상 | 확인할 것 |
 |---|---|
-| `Zlib Decoded` 탭이 안 보임 | prefix가 `SCAN_LIMIT`보다 긴지, 프리셋 사전(FDICT) / raw deflate인지 |
+| `Zlib Decoded` 탭이 안 보임 | prefix가 `SCAN_LIMIT`보다 긴지, 프리셋 사전(FDICT) / raw deflate인지, PNG/PDF 파일 안의 스트림인지 |
 | 자동 디코딩이 안 됨 | Target Scope 등록 여부, `IN_SCOPE_ONLY` 값 |
 | 재전송 시 서버 오류 | prefix 내 길이 필드 → `adjust_prefix()` 구현. `X-Zlib-Decoder` 헤더를 지우지 않았는지 |
 | 같은 요청이 두 번 처리됨 | 비슷한 기능의 다른 익스텐션(Pentagrid zlib-body 등)이 동시에 켜져 있는지 |
@@ -282,7 +290,7 @@ Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐�
 | 경고 | 확인할 것 |
 |---|---|
 | `marker invalid ... cache miss` 경고 | Burp 재시작 또는 캐시 만료. Proxy에서 요청을 새로 받아 Repeater로 보내기. 자주 겪으면 `INLINE_LIMIT`을 늘릴 것 |
-| `marker invalid ... checksum mismatch` 경고 | 마커 헤더 값이 수정됨. Intruder 페이로드 위치에 마커가 포함되지 않았는지 확인 |
+| `marker invalid ... checksum mismatch` / `checksum missing` 경고 | 마커 헤더 값이 수정됨. Intruder 페이로드 위치에 마커가 포함되지 않았는지 확인 |
 | `헤더 없이 평문 바디가 전송됨` 경고 | 디코딩했던 엔드포인트로 마커 없는 평문이 나감. `X-Zlib-Decoder` 헤더를 지웠는지 확인. 의도한 전송이면 무시해도 됨 |
 | `압축을 풀 수 없는 바이너리 바디가 ...` | 압축 스트림이 손상된 채 전송됐을 가능성이 높음. [한글 깨짐·압축 손상](#burp-repeater-주의-사항-한글-깨짐압축-손상)의 A 확인 |
 
@@ -317,7 +325,8 @@ Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐�
 - **raw deflate**(zlib/gzip 헤더 없는 deflate)는 시그니처가 없어서 자동 탐지 대상이 아닙니다.
 - 바디 안의 **첫 번째 압축 스트림만** 처리합니다.
 - 프리셋 사전(FDICT)을 쓰는 zlib 스트림은 지원하지 않습니다.
-- 재압축 결과가 원본과 바이트 단위로 같다는 보장은 없습니다. 압축 레벨은 맞추지만 구현체마다 출력이 다를 수 있습니다. 표준 inflate를 쓰는 서버라면 문제없습니다.
+- PNG / PDF 파일 안의 압축 스트림은 의도적으로 풀지 않습니다.
+- 평문을 수정했을 때 재압축 결과가 원본과 바이트 단위로 같다는 보장은 없습니다. 압축 레벨은 맞추지만 구현체마다 출력이 다를 수 있습니다. 표준 inflate를 쓰는 서버라면 문제없습니다.
 
 ---
 
