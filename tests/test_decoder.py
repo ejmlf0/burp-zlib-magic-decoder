@@ -277,6 +277,28 @@ class DecodeTest(Base):
             self.assertEqual(split(m.request)[1], body)
             self.assertFalse(self.ext.createNewInstance(None, True).isEnabled(request(body), True))
 
+    def test_many_false_candidates_stop_early(self):
+        # 후보마다 63MB 씩 풀리다가 마지막에 실패하는 바디
+        d = Deflater(9, True)
+        d.setInput(jarray.zeros(63 * 1024 * 1024, "b"))
+        d.finish()
+        buf = jarray.zeros(200000, "b")
+        bomb = ps(buf[:d.deflate(buf)])
+        d.end()
+        heads = ""
+        for i in range(280):
+            n = (279 - i) * 7
+            heads += "\x78\x01\x00" + struct.pack("<HH", n, n ^ 0xFFFF)
+        calls, saved = [], z._inflate
+        z._inflate = lambda *a: calls.append(1) or saved(*a)
+        try:
+            body = heads + bomb
+            self.assertEqual(split(self.decode(body).request)[1], body)
+        finally:
+            z._inflate = saved
+        self.assertTrue(len(calls) <= 2, len(calls))
+        self.assertTrue(u"탐색 중단" in self.cb.err[0])
+
     def test_tool_response(self):
         head = "HTTP/1.1 200 OK\r\nX: 1"
         m = Message(request(""), jb(head + "\r\n\r\n" + "HDR" + other_zlib(TEXT)))
@@ -341,6 +363,24 @@ class ReencodeTest(Base):
 
 
 class MarkerTest(Base):
+    def test_duplicate_markers_removed(self):
+        m = self.decode("HDR" + other_zlib(TEXT))
+        m.request = jb(ps(m.request).replace("\r\n\r\n", "\r\n" + MARKER + ": x\r\n\r\n", 1))
+        self.assertEqual(self.send(m)[1], "HDR" + other_zlib(TEXT))
+
+    def test_prefix_cache_is_bounded(self):
+        saved, z.PREFIX_CACHE_BYTES = z.PREFIX_CACHE_BYTES, 10000
+        try:
+            self.setUp()
+            for i in range(20):
+                self.decode(other_zlib(TEXT) + chr(65 + i) * 3000)
+            self.assertEqual(self.ext._cache._bytes, 9000)
+            body = other_zlib(TEXT) + "S" * 10001       # 보관할 수 없으면 디코딩하지 않는다
+            self.assertEqual(split(self.decode(body).request)[1], body)
+            self.assertTrue("PREFIX_CACHE_BYTES" in self.cb.err[0])
+        finally:
+            z.PREFIX_CACHE_BYTES = saved
+
     def tampered(self, change):
         m = self.decode("HDR" + other_zlib(TEXT))
         m.request = jb(change(ps(m.request)))
@@ -423,7 +463,64 @@ class LengthFieldTest(Base):
     def test_big_endian_field_followed_by_zeros(self):
         # 00 00 01 xx 00 00 00 처럼 두 가지로 읽히면 4바이트 정렬된 쪽을 고른다
         c = z.find_length_fields(jb("\0\0\0\x64\0\0\0\0"), 100, 5000, 0)
-        self.assertEqual(c, ([(0, 4, True, "c")], []))
+        self.assertEqual(c, ([(0, 4, True, "c", False)], [], []))
+
+    def test_length_including_field_itself(self):
+        # 필드가 바디 맨 앞이 아닐 때: 필드부터 끝까지, 압축 길이 + 필드 크기, 평문 길이 + 필드 크기
+        self.check(lambda c, p: "MAGC" + struct.pack(">I", c + 8),
+                   lambda pre, c, p: pre == "MAGC" + struct.pack(">I", c + 8), suffix="TAIL")
+        self.setUp()
+        self.check(lambda c, p: "MAGC" + struct.pack("<I", c + 4) + "\xfe",
+                   lambda pre, c, p: pre == "MAGC" + struct.pack("<I", c + 4) + "\xfe", suffix="TAIL")
+        self.setUp()
+        self.check(lambda c, p: "MAGC" + struct.pack(">I", p + 4),
+                   lambda pre, c, p: pre == "MAGC" + struct.pack(">I", p + 4))
+
+    def learn(self, make_prefix, *texts):
+        """길이가 다른 원본 요청을 Proxy 로 먼저 통과시킨다"""
+        for t in texts:
+            c = other_zlib(t)
+            self.decode(make_prefix(len(c), len(t)) + c)
+
+    def test_small_fields_need_another_request(self):
+        for mk in (lambda c, p: "\x01" + struct.pack(">H", c) + "\x05",
+                   lambda c, p: "\x09" + struct.pack(">I", c)[1:] + "\x05\x06",
+                   lambda c, p: "\x09" + struct.pack("<I", c)[:3] + "\x05\x06"):
+            self.setUp()
+            old = []
+            self.check(lambda c, p: old.append(mk(c, p)) or old[0],
+                       lambda pre, c, p: pre == old[0], updated=False)
+            self.setUp()
+            self.learn(mk, TEXT[:300])
+            self.check(mk, lambda pre, c, p: pre == mk(c, p))
+
+    def test_coincidence_rejected_by_other_requests(self):
+        clen = len(other_zlib(TEXT))
+        mk = lambda c, p: struct.pack(">II", clen, 7)       # 우연히 길이와 같은 고정값
+        self.learn(mk, TEXT[:300])
+        self.check(mk, lambda pre, c, p: pre == mk(c, p), updated=False)
+        self.assertTrue([s for s in self.cb.out if u"다른 요청에서는 맞지 않음" in s])
+
+    def test_same_length_requests_are_not_evidence(self):
+        c = len(other_zlib(TEXT))
+        x = z.LengthSample(jb(struct.pack(">I", c) + "A"), c, len(TEXT), 0)
+        f = z.find_length_fields(jb(struct.pack(">I", c) + "B"), c, len(TEXT), 0, [x])
+        self.assertEqual(f, ([(0, 4, True, "c", False)], [], []))
+
+    def test_one_odd_request_does_not_block(self):
+        mk = lambda c, p: "\x01\x02" + struct.pack(">I", c) + "\x03\x04"
+        self.learn(mk, TEXT[:200], TEXT[:300])
+        self.learn(lambda c, p: "ABCDEFGH", TEXT[:400])
+        self.check(mk, lambda pre, c, p: pre == mk(c, p))
+
+    def test_other_endpoint_not_used(self):
+        self.learn(lambda c, p: "\x01\x02\x03\x04", TEXT[:300])
+        m = Message(jb(ps(request("")).replace("/api", "/other")))
+        self.assertEqual(self.ext.samples_for(split(m.request)[0].split("\r\n")), ())
+        self.assertEqual(len(self.ext.samples_for(split(request(""))[0].split("\r\n"))), 1)
+
+    def test_tiny_value_ignored_without_evidence(self):
+        self.assertEqual(z.find_length_fields(jb("\0\0\0\1"), 100, 1, 0), ([], [], []))
 
     def test_unclear_field_untouched(self):
         # 압축 길이와 평문 길이가 같으면 어느 쪽인지 알 수 없다

@@ -60,15 +60,20 @@ AUTO_DECODE_BINARY = True           # 평문이 바이너리여도 Proxy 자동 
 SCAN_LIMIT = 2048                   # 바디 앞에서 시그니처를 찾을 최대 범위(바이트)
 MIN_STREAM_LEN = 8                  # 이보다 짧은 스트림은 무시 (오탐 방지)
 MAX_DECODED = 64 * 1024 * 1024      # 압축 해제 최대 크기 (zip bomb 방지)
+MAX_WASTED = 64 * 1024 * 1024       # 가짜 후보를 풀어 보는 데 쓰는 최대 총량. 넘으면 탐색 중단
 ALLOW_GZIP = True
 VERBOSE = False
 
 MARKER = "X-Zlib-Decoder"           # 디코딩된 메시지에 붙는 마커 헤더 (서버로는 안 나감)
 INLINE_LIMIT = 1024                 # prefix+suffix Base64 합계가 이 이하면 헤더에 인라인, 초과하면 캐시 ID
 CACHE_MAX = 1000                    # 캐시 최대 건수 (LRU)
+PREFIX_CACHE_BYTES = 128 * 1024 * 1024  # prefix/suffix 캐시의 최대 합계 크기 (LRU)
 ORIG_CACHE_BYTES = 64 * 1024 * 1024 # 원본 압축 스트림 캐시의 최대 합계 크기 (LRU)
 
 AUTO_LENGTH_FIELDS = True           # 평문을 수정하면 prefix 안의 길이 필드를 새 길이로 자동 갱신
+
+SAMPLES_PER_KEY = 8                 # 길이 필드를 대조하려고 host/path 마다 기억하는 원본 요청 수
+SAMPLE_KEYS_MAX = 500
 
 BINARY_RATIO = 0.05                 # 제어문자 비율이 이 이상이면 바이너리로 판정
 BINARY_SAMPLE = 4096                # 판정에 쓰는 앞부분 바이트 수
@@ -168,7 +173,14 @@ class Decoded(object):
 FLEVEL_TO_LEVEL = {0: 1, 1: 5, 2: 6, 3: 9}
 
 
-def _inflate(data, off, nowrap):
+class Budget(object):
+    """바디 하나를 탐색하면서 inflate 에 쓴 총량(입력 + 출력). 성공한 스트림은 탐색이 끝나므로 상관없다."""
+
+    def __init__(self, limit):
+        self.left = limit
+
+
+def _inflate(data, off, nowrap, budget):
     """off 부터 inflate. (plain, consumed) 또는 None"""
     inf = Inflater(nowrap)
     try:
@@ -192,10 +204,11 @@ def _inflate(data, off, nowrap):
     except ERRORS:
         return None
     finally:
+        budget.left -= inf.getBytesRead() + inf.getBytesWritten()
         inf.end()
 
 
-def _try_zlib(data, i):
+def _try_zlib(data, i, budget):
     if i + 2 > len(data):
         return None
     cmf = u8(data, i)
@@ -206,7 +219,7 @@ def _try_zlib(data, i):
         return None
     if flg & 0x20:          # FDICT (프리셋 사전) 은 지원 안 함
         return None
-    r = _inflate(data, i, False)   # zlib 모드: Adler-32 검증 포함
+    r = _inflate(data, i, False, budget)   # zlib 모드: Adler-32 검증 포함
     if r is None:
         return None
     plain, consumed = r
@@ -215,7 +228,7 @@ def _try_zlib(data, i):
     return plain, consumed, "zlib", FLEVEL_TO_LEVEL[flg >> 6]
 
 
-def _try_gzip(data, i):
+def _try_gzip(data, i, budget):
     n = len(data)
     if i + 18 > n or u8(data, i) != 0x1F or u8(data, i + 1) != 0x8B or u8(data, i + 2) != 0x08:
         return None
@@ -241,7 +254,7 @@ def _try_gzip(data, i):
         return None
     if pos >= n:
         return None
-    r = _inflate(data, pos, True)
+    r = _inflate(data, pos, True, budget)
     if r is None:
         return None
     plain, consumed = r
@@ -270,19 +283,24 @@ def in_file(prefix):
     return False
 
 
-def decode_body(body):
+def decode_body(body, warn=None):
     """바디에서 첫 번째 유효 압축 스트림을 찾아 Decoded 반환, 없으면 None.
     스트림이 PNG/PDF 파일 안에 있으면 None"""
     if body is None or len(body) < MIN_STREAM_LEN:
         return None
     end = min(len(body), SCAN_LIMIT)
+    budget = Budget(MAX_WASTED)
     for i in range(end):
+        if budget.left <= 0:
+            if warn:
+                warn(u"압축 스트림 탐색 중단: 가짜 후보를 푸는 데 쓴 총량이 MAX_WASTED 를 넘음 (offset %d)" % i)
+            return None
         b = body[i] & 0xFF
         r = None
         if (b & 0x0F) == 8:
-            r = _try_zlib(body, i)
+            r = _try_zlib(body, i, budget)
         elif b == 0x1F and ALLOW_GZIP:
-            r = _try_gzip(body, i)
+            r = _try_gzip(body, i, budget)
         if r is not None:
             plain, clen, fmt, level = r
             prefix = Arrays.copyOfRange(body, 0, i)
@@ -342,53 +360,102 @@ def compress(plain, fmt, level, win=7):
     return _deflate(plain, level, win)
 
 
-def find_length_fields(prefix, clen, plen, slen):
-    """prefix 에서 길이 필드로 보이는 곳을 찾는다. (fields, unclear) 반환.
+class LengthSample(object):
+    """길이 필드 대조용 원본 요청 기록"""
+    __slots__ = ("prefix", "clen", "plen", "slen")
 
-    fields 는 (pos, size, big_endian, kind) 목록이고 kind 는 "c"(압축 길이) 또는 "p"(평문 길이).
-    압축 길이에는 suffix 를 포함한 길이, 필드 뒤 전체 길이, 바디 전체 길이도 포함한다.
-    재압축하면 모두 같은 만큼 변하므로 구분할 필요가 없다.
+    def __init__(self, prefix, clen, plen, slen):
+        self.prefix, self.clen, self.plen, self.slen = prefix, clen, plen, slen
 
-    우연히 일치하는 경우를 줄이려고 4바이트 필드는 prefix 전체에서, 2바이트 필드는 압축 스트림
-    바로 앞에서만 찾는다. 어느 쪽인지 정할 수 없는 위치는 unclear 에 넣고 건드리지 않는다."""
+    def same(self, o):
+        return ((self.clen, self.plen, self.slen) == (o.clen, o.plen, o.slen) and
+                same_bytes(self.prefix, o.prefix))
+
+    def formulas(self, pos, size, big):
+        """pos 의 정수가 어떤 길이와 일치하는지. (압축 길이 계열, 평문 길이 계열) 집합.
+        압축 길이 계열은 재압축하면 모두 같은 만큼 변한다."""
+        v = read_uint(self.prefix, pos, size, big)
+        rest = len(self.prefix) - pos + self.clen + self.slen
+        c = set()
+        for name, n in (("clen", self.clen), ("clen+size", self.clen + size),
+                        ("clen+suffix", self.clen + self.slen),
+                        ("after", rest - size), ("from", rest), ("total", rest + pos)):
+            if v == n:
+                c.add(name)
+        p = set()
+        for name, n in (("plen", self.plen), ("plen+size", self.plen + size)):
+            if v == n:
+                p.add(name)
+        return c, p
+
+
+MIN_UNCONFIRMED = 16    # 대조할 요청이 없을 때, 이보다 작은 값은 우연일 수 있어 무시
+
+
+def find_length_fields(prefix, clen, plen, slen, samples=()):
+    """prefix 에서 길이 필드로 보이는 곳을 찾는다. (fields, unclear, rejected) 반환.
+
+    fields 는 (pos, size, big_endian, kind, confirmed) 목록이고 kind 는 "c"(압축 길이) 또는 "p"(평문 길이).
+
+    samples 에 길이가 다른 원본 요청이 있으면 같은 위치를 대조해, 절반 이상에서 같은 공식으로
+    맞을 때만 인정한다(confirmed). 맞지 않으면 우연으로 보고 rejected 에 넣는다.
+    대조할 요청이 없으면 4바이트 필드는 prefix 전체에서, 2바이트 필드는 압축 스트림 바로 앞에서만
+    인정한다. 어느 쪽인지 정할 수 없는 위치는 unclear 에 넣고 건드리지 않는다."""
     n = len(prefix)
-    total = n + clen + slen
+    me = LengthSample(prefix, clen, plen, slen)
+    samples = [x for x in samples if len(x.prefix) == n]
+    others = ([x for x in samples if x.clen != clen], [x for x in samples if x.plen != plen])
+    cands, rejected = [], []
+    for size in (4, 3, 2):
+        for pos in range(n - size + 1):
+            for big in (True, False):
+                hit = me.formulas(pos, size, big)
+                if not (hit[0] or hit[1]):
+                    continue
+                strong = size == 4 or (size == 2 and pos == n - 2)
+                state = {}      # kind -> confirmed
+                for fam, kind in ((0, "c"), (1, "p")):
+                    if not hit[fam]:
+                        continue
+                    if others[fam]:
+                        ok = len([x for x in others[fam]
+                                  if hit[fam] & x.formulas(pos, size, big)[fam]])
+                        if ok * 2 >= len(others[fam]):
+                            state[kind] = True
+                        elif strong:
+                            rejected.append((pos, size, big, kind, False))
+                    elif strong and read_uint(prefix, pos, size, big) >= MIN_UNCONFIRMED:
+                        state[kind] = False
+                if not state:
+                    continue
+                conf = True in state.values()
+                kinds = [k for k in state if state[k] == conf]
+                cands.append((pos, size, big, kinds[0] if len(kinds) == 1 else "?", conf))
 
-    def match(pos, size):
-        out = []
-        for big in (True, False):
-            v = read_uint(prefix, pos, size, big)
-            is_c = v in (clen, clen + slen, total - pos - size, total)
-            is_p = v == plen
-            if is_c or is_p:
-                out.append((pos, size, big, "?" if is_c and is_p else ("c" if is_c else "p")))
-        return out
+    def overlap(f, g):
+        return f[0] < g[0] + g[1] and g[0] < f[0] + f[1]
 
-    found = []
-    for pos in range(n - 3):
-        found += match(pos, 4)
-    if n >= 2 and not [f for f in found if f[0] + 4 > n - 2]:
-        found += match(n - 2, 2)
-
+    # 대조로 확인된 것, 큰 필드 순으로 정하고 겹치는 나머지는 버린다
     fields, unclear = [], []
-    while found:
-        # 서로 겹치는 후보 묶음
-        group, end = [found.pop(0)], 0
-        end = group[0][0] + group[0][1]
-        while found and found[0][0] < end:
-            f = found.pop(0)
-            group.append(f)
-            end = max(end, f[0] + f[1])
-        if len(group) > 1:
-            best = ([f for f in group if f[0] + f[1] == n] or
-                    [f for f in group if f[0] % 4 == 0])
-            if len(best) == 1:
-                group = best
-        if len(group) == 1 and group[0][3] != "?":
-            fields.append(group[0])
-        else:
-            unclear.append(group[0])
-    return fields, unclear
+    for conf in (True, False):
+        for size in (4, 3, 2):
+            found = [f for f in cands if f[1] == size and f[4] == conf and
+                     not [g for g in fields + unclear if overlap(f, g)]]
+            while found:
+                group = [found.pop(0)]
+                while found and overlap(group[-1], found[0]):
+                    group.append(found.pop(0))
+                if len(group) > 1:
+                    best = ([f for f in group if f[0] + f[1] == n] or
+                            [f for f in group if f[0] % 4 == 0])
+                    if len(best) == 1:
+                        group = best
+                if len(group) == 1 and group[0][3] != "?":
+                    fields.append(group[0])
+                else:
+                    unclear.append(group[0])
+    rejected = [f for f in rejected if not [g for g in fields + unclear if overlap(f, g)]]
+    return sorted(fields), sorted(unclear), sorted(rejected)
 
 
 def read_uint(data, pos, size, big):
@@ -399,19 +466,20 @@ def read_uint(data, pos, size, big):
 
 
 def describe_field(f):
-    return u"offset %d, %d바이트 %s, %s" % (
+    return u"offset %d, %d바이트 %s, %s%s" % (
         f[0], f[1], "big-endian" if f[2] else "little-endian",
-        {"c": u"압축 길이", "p": u"평문 길이"}.get(f[3], u"압축/평문 길이 구분 불가"))
+        {"c": u"압축 길이", "p": u"평문 길이"}.get(f[3], u"압축/평문 길이 구분 불가"),
+        u", 다른 요청과 대조함" if f[4] else "")
 
 
-def update_length_fields(prefix, old_clen, old_plen, slen, new_clen, new_plen, log=None):
+def update_length_fields(prefix, old_clen, old_plen, slen, new_clen, new_plen, log=None, samples=()):
     """길이 필드를 새 길이로 바꾼 prefix 를 반환. log 가 있으면 바꾼 내용을 알린다."""
     if new_clen == old_clen and new_plen == old_plen:
         return prefix
-    fields, unclear = find_length_fields(prefix, old_clen, old_plen, slen)
+    fields, unclear, rejected = find_length_fields(prefix, old_clen, old_plen, slen, samples)
     out = Arrays.copyOf(prefix, len(prefix))
     for f in fields:
-        pos, size, big, kind = f
+        pos, size, big, kind = f[:4]
         old = read_uint(prefix, pos, size, big)
         new = old + (new_clen - old_clen if kind == "c" else new_plen - old_plen)
         if new == old:
@@ -429,15 +497,20 @@ def update_length_fields(prefix, old_clen, old_plen, slen, new_clen, new_plen, l
         if log:
             log(u"길이 필드 갱신 안 함, 필드를 확정할 수 없음 (%s). 필요하면 adjust_prefix() 로 처리하세요."
                 % describe_field(f))
+    for f in rejected:
+        if log:
+            log(u"길이 필드 갱신 안 함, 길이와 값이 같지만 다른 요청에서는 맞지 않음 (%s)" % describe_field(f))
     return out
 
 
-def rebuild_body(prefix, plain, suffix, fmt, level, is_request, win=7, old_lens=None, log=None):
-    """old_lens: 원본의 (압축 길이, 평문 길이). 있으면 prefix 의 길이 필드를 자동 갱신"""
+def rebuild_body(prefix, plain, suffix, fmt, level, is_request, win=7, old_lens=None, log=None,
+                 samples=()):
+    """old_lens: 원본의 (압축 길이, 평문 길이). 있으면 prefix 의 길이 필드를 자동 갱신
+    samples: 길이 필드를 대조할 같은 host/path 의 원본 요청"""
     comp = compress(plain, fmt, level, win)
     if AUTO_LENGTH_FIELDS and old_lens is not None and len(prefix) > 0:
         prefix = update_length_fields(prefix, old_lens[0], old_lens[1], len(suffix),
-                                      len(comp), len(plain), log)
+                                      len(comp), len(plain), log, samples)
     prefix = adjust_prefix(prefix, comp, plain, fmt, is_request)
     return concat(prefix, comp, suffix)
 
@@ -482,8 +555,9 @@ class LRUCache(object):
         self._lock = threading.Lock()
 
     def put(self, key, val):
+        """저장했으면 True"""
         if self._maxbytes is not None and self._sizeof(val) > self._maxbytes:
-            return      # 하나가 한도를 넘으면 저장하지 않음 (다른 항목까지 밀어내지 않도록)
+            return False    # 하나가 한도를 넘으면 저장하지 않음 (다른 항목까지 밀어내지 않도록)
         with self._lock:
             if key in self._d:
                 self._bytes -= self._sizeof(self._d.pop(key))
@@ -492,6 +566,7 @@ class LRUCache(object):
             while len(self._d) > self._max or (self._maxbytes is not None and
                                                self._bytes > self._maxbytes):
                 self._bytes -= self._sizeof(self._d.popitem(last=False)[1])
+        return True
 
     def get(self, key):
         with self._lock:
@@ -518,7 +593,9 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
     def registerExtenderCallbacks(self, callbacks):
         self._cb = callbacks
         self._h = callbacks.getHelpers()
-        self._cache = LRUCache(CACHE_MAX)           # id -> (prefix, suffix)
+        self._cache = LRUCache(CACHE_MAX, PREFIX_CACHE_BYTES,
+                               lambda v: len(v[0]) + len(v[1]))     # id -> (prefix, suffix)
+        self._samples = LRUCache(SAMPLE_KEYS_MAX)   # "host/path" -> (LengthSample, ...)
         self._origs = LRUCache(CACHE_MAX, ORIG_CACHE_BYTES, lambda v: len(v[0]))  # id -> (stream, sha256(plain))
         self._endpoints = LRUCache(KNOWN_ENDPOINTS_MAX)   # "host/path" -> True
         self._warned = LRUCache(KNOWN_ENDPOINTS_MAX)
@@ -554,6 +631,7 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         return UUID.randomUUID().toString().replace("-", "")[:16]
 
     def make_marker(self, d, ce, keep_original):
+        """마커 헤더. prefix/suffix 가 너무 커서 보관할 수 없으면 None"""
         b64 = lambda x: self._h.base64Encode(x) if len(x) > 0 else ""
         pre, suf = b64(d.prefix), b64(d.suffix)
         fields = [("v", "2"), ("fmt", d.fmt), ("lvl", str(d.level))]
@@ -571,7 +649,8 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
             fields += [("pre", pre), ("suf", suf)]
         else:
             cid = self.new_id()
-            self._cache.put(cid, (d.prefix, d.suffix))
+            if not self._cache.put(cid, (d.prefix, d.suffix)):
+                return None
             fields.append(("id", cid))
         body = "; ".join("%s=%s" % kv for kv in fields)
         return "%s: %s; crc=%s" % (MARKER, body, crc_hex(body))
@@ -616,6 +695,24 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         except ERRORS:
             return None
 
+    # ---------- 길이 필드 대조용 원본 요청 ----------
+    def sample_key(self, headers):
+        parts = headers[0].split(" ")
+        return "%s%s" % (header_value(headers, "Host") or "",
+                         parts[1].split("?", 1)[0] if len(parts) > 1 else "")
+
+    def add_sample(self, headers, d):
+        if not AUTO_LENGTH_FIELDS or len(d.prefix) == 0:
+            return
+        new = LengthSample(d.prefix, d.clen, len(d.plain), len(d.suffix))
+        key = self.sample_key(headers)
+        old = self._samples.get(key) or ()
+        if not [x for x in old if x.same(new)]:
+            self._samples.put(key, (old + (new,))[-SAMPLES_PER_KEY:])
+
+    def samples_for(self, headers):
+        return self._samples.get(self.sample_key(headers)) or ()
+
     def in_scope(self, mi):
         if not IN_SCOPE_ONLY:
             return True
@@ -636,14 +733,19 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
             headers, off = self.analyze(req, True)
             if self.find_marker(headers) >= 0:
                 return
-            d = decode_body(Arrays.copyOfRange(req, off, len(req)))
+            d = decode_body(Arrays.copyOfRange(req, off, len(req)), self.warn)
             if d is None:
                 return
             if d.binary and not AUTO_DECODE_BINARY:
                 self.dbg("binary plaintext, proxy auto-decode skipped")
                 return
             ce = pop_content_encoding(headers)
-            headers.append(self.make_marker(d, ce, True))
+            marker = self.make_marker(d, ce, True)
+            if marker is None:
+                self.warn(u"prefix/suffix 가 PREFIX_CACHE_BYTES 보다 커서 자동 디코딩 안 함 (원본 유지)")
+                return
+            self.add_sample(headers, d)
+            headers.append(marker)
             mi.setRequest(self._h.buildHttpMessage(headers, d.plain))   # Content-Length 자동 재계산
             key = self.endpoint_key(mi)
             if key:
@@ -671,14 +773,16 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
             self._check_missing_marker(toolFlag, mi, req, off)
             return
         marker = headers[idx]
-        del headers[idx]            # 어떤 경우든 마커는 서버로 보내지 않음
+        # 어떤 경우든 마커는 서버로 보내지 않음 (여러 개 있어도 모두 제거)
+        headers = [h for h in headers if not h.lower().startswith(MARKER.lower() + ":")]
         plain = Arrays.copyOfRange(req, off, len(req))
         try:
             fmt, lvl, win, pre, suf, ce, orig, lens = self.parse_marker(marker)
             if orig is not None and same_bytes(sha256(plain), orig[1]):
                 body = concat(pre, orig[0], suf)    # 수정하지 않았으면 원본 바이트 그대로
             else:
-                body = rebuild_body(pre, plain, suf, fmt, lvl, True, win, lens, self.log)
+                body = rebuild_body(pre, plain, suf, fmt, lvl, True, win, lens, self.log,
+                                    self.samples_for(headers))
         except ERRORS as e:
             self.warn(u"marker invalid -> 재압축 안 함, 평문 그대로 전송: %s (%s)"
                       % (e, self.endpoint_key(mi)))
@@ -722,11 +826,15 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         headers, off = self.analyze(resp, False)
         if self.find_marker(headers) >= 0:
             return
-        d = decode_body(Arrays.copyOfRange(resp, off, len(resp)))
+        d = decode_body(Arrays.copyOfRange(resp, off, len(resp)), self.warn)
         if d is None:
             return
         ce = pop_content_encoding(headers)
-        headers.append(self.make_marker(d, ce, False))
+        marker = self.make_marker(d, ce, False)
+        if marker is None:
+            self.warn(u"prefix/suffix 가 PREFIX_CACHE_BYTES 보다 커서 응답 디코딩 안 함 (원본 유지)")
+            return
+        headers.append(marker)
         mi.setResponse(self._h.buildHttpMessage(headers, d.plain))
         self.dbg("response decoded (%s, off=%d, ce=%s)" % (d.fmt, d.offset, ce or "-"))
 
@@ -813,7 +921,8 @@ class ZlibTab(IMessageEditorTab):
             return self._msg
         headers, off = self._ext.analyze(self._msg, self._isReq)
         body = rebuild_body(d.prefix, newplain, d.suffix, d.fmt, d.level, self._isReq, d.win,
-                            (d.clen, len(d.plain)))
+                            (d.clen, len(d.plain)), None,
+                            self._ext.samples_for(headers) if self._isReq else ())
         return self._ext._h.buildHttpMessage(headers, body)
 
     def isModified(self):
