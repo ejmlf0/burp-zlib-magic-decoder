@@ -102,6 +102,12 @@ def u8(data, i):
     return data[i] & 0xFF
 
 
+def same_bytes(a, b):
+    """Jython 에서 java.util.Arrays.equals(byte[], byte[]) 는 Object 오버로드로 불려
+    내용이 같아도 False 가 되므로, 배열 내용을 비교하는 == 를 쓴다."""
+    return a is not None and b is not None and len(a) == len(b) and a == b
+
+
 def crc_hex(s):
     c = CRC32()
     c.update(JString(s).getBytes("UTF-8"))
@@ -553,6 +559,7 @@ class ZlibTab(IMessageEditorTab):
         self._banner = JLabel("")
         self._banner.setOpaque(True)
         self._banner.setBackground(Color(255, 236, 179))
+        self._banner.setForeground(Color(62, 39, 35))    # 어두운 테마의 밝은 기본 글자색 대신 고정
         self._banner.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8))
         self._banner.setVisible(False)
         self._panel = JPanel(BorderLayout())
@@ -616,7 +623,7 @@ class ZlibTab(IMessageEditorTab):
             return self._msg
         d = self._dec
         newplain = self._txt.getText()
-        if Arrays.equals(newplain, d.plain):    # 문자셋 왕복으로 바뀐 게 없으면 원본 그대로
+        if same_bytes(newplain, d.plain):    # 문자셋 왕복으로 바뀐 게 없으면 원본 그대로
             return self._msg
         headers, off = self._ext.analyze(self._msg, self._isReq)
         body = rebuild_body(d.prefix, newplain, d.suffix, d.fmt, d.level, self._isReq)
