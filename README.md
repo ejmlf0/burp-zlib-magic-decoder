@@ -22,7 +22,7 @@ HTTP 바디 안에 **zlib / gzip 압축 스트림**을 실어 보내는 애플�
 | 마커 크기 고정 | prefix/suffix가 작으면 헤더에 인라인, 크면(기본 1KB 초과) 내부 LRU 캐시 ID만 기록 |
 | 마커 무결성 | 마커 필드에 CRC32 체크섬. 값이 깨지면 재압축하지 않고 경고만 남김 (익스텐션은 계속 동작) |
 | 바이너리 평문 | NUL 또는 제어문자 비율 5% 이상이면 바이너리로 판정 → 탭을 읽기 전용으로 전환하고 경고 배너 표시 |
-| 마커 유실 경고 | 디코딩했던 엔드포인트로 마커 없는 평문이 나가면 Output/Errors 탭에 경고 |
+| 마커 유실·손상 경고 | 디코딩했던 엔드포인트로 마커 없는 평문이나 압축이 풀리지 않는 바이너리 바디가 나가면 Output/Errors 탭에 경고 |
 | 안전장치 | 스코프 한정, 탐색 범위 제한, 압축 해제 최대 크기 제한(zip bomb 방지), 리스너 예외 시 원본 유지 |
 
 ---
@@ -178,6 +178,8 @@ def adjust_prefix(prefix, compressed, plain, fmt, is_request):
 | `marker invalid ... cache miss` 경고 | Burp 재시작 또는 캐시 만료. Proxy에서 요청을 새로 받아 Repeater로 보내기. 자주 겪으면 `INLINE_LIMIT`을 늘릴 것 |
 | `marker invalid ... checksum mismatch` 경고 | 마커 헤더 값이 수정됨. Intruder 페이로드 위치에 마커가 포함되지 않았는지 확인 |
 | 탭이 편집되지 않음 | 평문이 바이너리로 판정된 경우. 배너 문구 확인. 꼭 수정해야 하면 Hex 편집 후 직접 재압축 |
+| `헤더 없이 평문 바디가 전송됨` 경고 | 디코딩했던 엔드포인트로 마커 없는 평문이 나감. `X-Zlib-Decoder` 헤더를 지웠는지 확인. 의도한 전송이면 무시해도 됨 |
+| `압축을 풀 수 없는 바이너리 바디` 경고 | 압축 스트림이 손상된 채 전송됐을 가능성이 높음. 아래 [Burp Repeater 주의 사항](#burp-repeater-주의-사항) 참고 |
 | Repeater에서 `Zlib Decoded` 탭이 사라지거나, 두 번째 전송부터 서버가 압축을 풀지 못함 | Burp 문자 집합을 UTF-8로 고정했을 때 발생. 아래 [Burp Repeater 주의 사항](#burp-repeater-주의-사항) 참고 |
 | Repeater에서 같은 평문 요청을 두 번째 보낼 때 한글이 깨짐 | Burp 자체 문제. 아래 [Burp Repeater 주의 사항](#burp-repeater-주의-사항) 참고 |
 | 화면에서만 한글이 깨져 보임 | Burp **Settings → User interface → Message editor → Character sets** 설정 확인 |
@@ -219,6 +221,8 @@ Burp Community 2026.12.4(Windows)에서 확인했습니다. 두 가지 모두 **
 - `Zlib Decoded` 탭에서 내용을 고쳤다가 원래대로 되돌리면 다시 압축되던 문제: 수정 전 버전에서 재현했고, 수정 후에는 원본 요청이 바이트 그대로 전송됩니다.
 - 어두운 테마에서 탭 위쪽 배너 글자가 잘 보이지 않던 문제: 글자색을 고정해 읽을 수 있습니다.
 - 수정 후에도 zlib·gzip 디코딩, 재압축 전송, 탭에서 값 수정이 정상 동작했습니다.
+
+이후 추가한 바이너리 바디 경고 구분은 Jython 2.7.4와 모의 Burp API로만 확인했습니다.
 
 ---
 
