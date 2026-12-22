@@ -513,18 +513,27 @@ class BurpExtender(IBurpExtender, IHttpListener, IProxyListener, IMessageEditorT
         self.dbg("request re-encoded (%s, %d -> %d bytes, ce=%s)" % (fmt, len(plain), len(body), ce or "-"))
 
     def _check_missing_marker(self, toolFlag, mi, req, off):
-        """디코딩했던 엔드포인트로 마커 없는 평문 요청이 나가면 경고 (요청은 그대로 전송)"""
+        """디코딩했던 엔드포인트로 마커 없이 압축도 풀리지 않는 요청이 나가면 경고 (요청은 그대로 전송).
+        바이너리 바디면 마커 유실보다 압축 스트림 손상일 가능성이 높으므로 문구를 구분한다."""
         if not WARN_MISSING_MARKER or toolFlag == self._cb.TOOL_PROXY:
             return
         key = self.endpoint_key(mi)
         if not key or key not in self._endpoints:
             return
-        if decode_body(Arrays.copyOfRange(req, off, len(req))) is not None:
-            return      # 이미 압축된 바디 -> 정상
-        wkey = "%s|%d" % (key, toolFlag)
+        body = Arrays.copyOfRange(req, off, len(req))
+        if len(body) == 0 or decode_body(body) is not None:
+            return      # 바디 없음 / 이미 압축된 바디 -> 정상
+        binary = is_binary(body)
+        wkey = "%s|%d|%s" % (key, toolFlag, binary)
         if wkey in self._warned:
             return
         self._warned.put(wkey, True)
+        if binary:
+            self.warn(u"압축을 풀 수 없는 바이너리 바디가 %s 헤더 없이 전송됨: %s (tool=%s). "
+                      u"압축 스트림이 손상됐을 수 있습니다. Repeater에서 반복 전송했다면 Burp의 "
+                      u"Character sets 설정이 UTF-8 고정인지 확인하세요 (README의 Burp Repeater 주의 사항)."
+                      % (MARKER, key, self._cb.getToolName(toolFlag)))
+            return
         self.warn(u"%s 헤더 없이 평문 바디가 전송됨: %s (tool=%s). "
                   u"마커를 지웠다면 서버는 압축되지 않은 바디를 받습니다."
                   % (MARKER, key, self._cb.getToolName(toolFlag)))
