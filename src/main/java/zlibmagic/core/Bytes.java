@@ -54,19 +54,31 @@ public final class Bytes {
         return false;
     }
 
+    /** 넥사크로 SSV 인지. "SSV:utf-8" 이나 "SSV" 뒤에 레코드 구분자(RS)가 온다. */
+    private static boolean isSsv(byte[] b) {
+        return b.length > 3 && b[0] == 'S' && b[1] == 'S' && b[2] == 'V' && (b[3] == ':' || b[3] == 0x1E);
+    }
+
+    /** 텍스트에 나오지 않는 제어문자인지. SSV 의 구분자(RS, US)와 빈 값(ETX)은 텍스트로 본다. */
+    private static boolean isControl(int c, boolean ssv) {
+        return c >= 0 && c < 0x20 && c != '\t' && c != '\n' && c != '\r'
+                && !(ssv && (c == 0x1E || c == 0x1F || c == 0x03));
+    }
+
     /**
-     * NUL 이 있거나 제어문자(탭/개행 제외) 비율이 높으면 바이너리.
+     * NUL 이 있거나 제어문자(탭/개행/SSV 구분자 제외) 비율이 높으면 바이너리.
      * 0x80 이상은 UTF-8 / EUC-KR / CP949 한글일 수 있으므로 텍스트로 본다.
      */
     public static boolean isBinary(byte[] b) {
         int n = Math.min(b.length, BINARY_SAMPLE);
         int ctrl = 0;
+        boolean ssv = isSsv(b);
         for (int i = 0; i < n; i++) {
             int c = u8(b, i);
             if (c == 0) {
                 return true;
             }
-            if ((c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7F) {
+            if (isControl(c, ssv) || c == 0x7F) {
                 ctrl++;
             }
         }
@@ -79,8 +91,9 @@ public final class Bytes {
      * @param cut 끝이 글자 중간에서 잘렸을 수 있는지
      */
     static boolean isText(byte[] b, boolean cut) {
+        boolean ssv = isSsv(b);
         for (byte c : b) {
-            if (c >= 0 && c < 0x20 && c != '\t' && c != '\r' && c != '\n') {
+            if (isControl(c, ssv)) {
                 return false;
             }
         }

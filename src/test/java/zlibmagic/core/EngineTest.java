@@ -462,6 +462,21 @@ class EngineTest {
         }
     }
 
+    /** 넥사크로 SSV 는 제어문자(RS, US, ETX)로 값을 나누지만 텍스트다. */
+    @Test
+    void nexacroSsvIsText() {
+        String ssv = "SSV:utf-8\u001eDataset:ds\u001e_RowType_\u001fA:STRING(10)\u001fB:INT\u001e"
+                + "N\u001f값\u001f1\u001eN\u001f\u0003\u001f2\u001e\u001e";
+        assertFalse(Bytes.isBinary(b(ssv)));
+        assertTrue(Bytes.isBinary(b(ssv.substring(4))));      // SSV 표시가 없으면 예전처럼 바이너리
+        for (byte[] c : List.of(zlib(ssv), gzip(ssv), deflate(ssv, true))) {
+            byte[] body = b("SSV:utf-8\u001ed=" + b64(c) + "\u001eDataset:d\u001e_RowType_\u001fA\u001eN\u001f\u0003\u001e\u001e");
+            assertEquals(List.of(ssv), plains(body, null));
+            assertFalse(engine.find(body, null, null).get(0).binary());
+            assertEquals(List.of(ssv + "N"), plains(tab(body, null, 0, ssv + "N"), null));
+        }
+    }
+
     /** 첫 바이트가 %22 처럼 Base64 에도 바이너리에도 없는 글자여도 데이터의 시작이다. */
     @Test
     void percentEncodedDataMayStartWithSymbol() {
