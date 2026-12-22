@@ -11,14 +11,14 @@ import java.util.List;
  *
  * @param urlSafe  Base64 에서 -_ 를 쓰는지
  * @param padding  Base64 끝에 = 를 붙이는지
- * @param escape   Base64 의 + / = 와 줄바꿈을 %XX 로 쓰는지
+ * @param escape   퍼센트 인코딩을 겹친 횟수. 1 이면 %XX, 2 면 %25XX. Base64 에서는 + / = 와 줄바꿈에만 쓰고, 쓰지 않으면 0
  * @param lower    HEX 와 %XX 에 소문자를 쓰는지
  * @param plus     퍼센트 인코딩에서 공백을 + 로 쓰는지
  * @param lineLen  Base64 한 줄 길이. 줄바꿈이 없으면 0
  * @param newline  줄바꿈 표기. 0 없음, 1 CRLF, 2 LF, 3 이스케이프된 \r\n, 4 이스케이프된 \n
  * @param trailing 마지막 줄 뒤에도 줄바꿈이 있는지
  */
-record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, boolean lower, boolean plus,
+record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolean lower, boolean plus,
                  int lineLen, int newline, boolean trailing) {
 
     enum Kind {BASE64, HEX, PERCENT}
@@ -26,6 +26,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
     private static final String[] NEWLINES = {"", "\r\n", "\n", "\\r\\n", "\\n"};
     private static final int MIN_TOKEN = 12;
     private static final int MIN_LINE = 60;
+    private static final int MAX_ESCAPE = 3;
 
     /** 바디 안에서 감싼 데이터로 보이는 구간. bytes 는 감싼 것을 벗긴 내용. 감싼 데이터가 아니면 codec 이 null */
     record Token(int start, int end, TextCodec codec, byte[] bytes) {
@@ -34,15 +35,15 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
     String describe() {
         return switch (kind) {
             case HEX -> "hex";
-            case PERCENT -> "url";
-            case BASE64 -> (escape ? "url+" : "") + (urlSafe ? "base64url" : "base64");
+            case PERCENT -> "url" + "+url".repeat(escape - 1);
+            case BASE64 -> "url+".repeat(escape) + (urlSafe ? "base64url" : "base64");
         };
     }
 
     // ---------- 마커에 넣는 표기 ----------
     String id() {
         return "bhp".charAt(kind.ordinal()) + (urlSafe ? "u" : "") + (padding ? "d" : "")
-                + (escape ? "e" : "") + (lower ? "l" : "") + (plus ? "s" : "") + (trailing ? "t" : "")
+                + "e".repeat(kind == Kind.PERCENT ? escape - 1 : escape) + (lower ? "l" : "") + (plus ? "s" : "") + (trailing ? "t" : "")
                 + (newline > 0 ? newline + "." + lineLen : "");
     }
 
@@ -65,7 +66,11 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
                 throw new IllegalArgumentException("bad enc=" + id);
             }
         }
-        return new TextCodec(Kind.values()[kind], flags.contains("u"), flags.contains("d"), flags.contains("e"),
+        int escape = (int) flags.chars().filter(c -> c == 'e').count() + (kind == Kind.PERCENT.ordinal() ? 1 : 0);
+        if (escape > MAX_ESCAPE) {
+            throw new IllegalArgumentException("bad enc=" + id);
+        }
+        return new TextCodec(Kind.values()[kind], flags.contains("u"), flags.contains("d"), escape,
                 flags.contains("l"), flags.contains("s"), lineLen, newline, flags.contains("t"));
     }
 
@@ -84,7 +89,8 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
                     if (c < 0x80 && (Character.isLetterOrDigit(c) || "-_.~".indexOf(c) >= 0)) {
                         sb.append(c);
                     } else if (c == ' ' && plus) {
-                        sb.append('+');
+                        // 한 번 더 인코딩하면 + 도 %2B 가 된다
+                        sb.append(escape == 1 ? "+" : "%" + "25".repeat(escape - 2) + "2B");
                     } else {
                         percent(sb, c);
                     }
@@ -107,7 +113,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
                         lines.append(NEWLINES[newline]);
                     }
                 }
-                if (!escape) {
+                if (escape == 0) {
                     sb = lines;
                 } else {
                     for (int i = 0; i < lines.length(); i++) {
@@ -125,7 +131,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
     }
 
     private void percent(StringBuilder sb, char c) {
-        hex(sb.append('%'), c);
+        hex(sb.append('%').append("25".repeat(escape - 1)), c);
     }
 
     private void hex(StringBuilder sb, int b) {
@@ -203,8 +209,9 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
         private int skip() {
             int c = Bytes.u8(body, pos);
             if (c == '%') {
-                int v = hex(body, pos + 1, 2);
-                return v < 0 ? 1 : isB64(v) || pos >= noPercent ? 0 : 3;
+                int depth = percentDepth(body, pos);
+                int v = percent(body, pos, depth);
+                return v < 0 ? 1 : isB64(v) || pos >= noPercent ? 0 : 1 + 2 * depth;
             }
             if (c != '\\') {
                 return isB64(c) ? 0 : 1;
@@ -257,6 +264,25 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
         return v;
     }
 
+    /** pos 의 % 가 몇 번 겹쳐 인코딩된 것인지. %XX 는 1, %25XX 는 2 */
+    private static int percentDepth(byte[] b, int pos) {
+        int depth = 1;
+        while (depth < MAX_ESCAPE && percent(b, pos, depth) == '%' && percent(b, pos, depth + 1) >= 0) {
+            depth++;
+        }
+        return depth;
+    }
+
+    /** pos 에서 depth 번 겹쳐 인코딩된 바이트. 길이는 1 + 2 * depth. 그런 표기가 아니면 -1 */
+    private static int percent(byte[] b, int pos, int depth) {
+        for (int k = 1; k < depth; k++) {
+            if (hex(b, pos + 2 * k - 1, 2) != '%') {
+                return -1;
+            }
+        }
+        return hex(b, pos + 2 * depth - 1, 2);
+    }
+
     private static boolean hasLowerHex(byte[] b, int pos, int digits) {
         for (int k = 0; k < digits; k++) {
             if (b[pos + k] >= 'a' && b[pos + k] <= 'f') {
@@ -268,6 +294,18 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
 
     /** 바이너리를 그대로 퍼센트 인코딩한 구간. 바이너리 바이트가 없으면 codec 이 null */
     private static Token percentToken(byte[] b, int start) {
+        Token once = percentToken(b, start, 1);
+        for (int depth = 2; depth <= MAX_ESCAPE && once.codec == null; depth++) {
+            // 겹쳐 인코딩했으면 값 전체가 같은 방식이어야 한다
+            Token t = percentToken(b, start, depth);
+            if (t.codec != null && t.end == once.end) {
+                return t;
+            }
+        }
+        return once;
+    }
+
+    private static Token percentToken(byte[] b, int start, int depth) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         boolean binary = false;
         boolean lower = false;
@@ -276,15 +314,20 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
         while (i < b.length) {
             int c = Bytes.u8(b, i);
             if (c == '%') {
-                int v = hex(b, i + 1, 2);
-                if (v < 0) {
+                int v = percent(b, i, depth);
+                if (v >= 0) {
+                    binary |= isBinary(v);
+                    lower |= hasLowerHex(b, i + 2 * depth - 1, 2);
+                    out.write(v);
+                    i += 1 + 2 * depth;
+                } else if (depth > 1 && percent(b, i, depth - 1) == '+') {
+                    plus = true;
+                    out.write(' ');
+                    i += 2 * depth - 1;
+                } else {
                     break;
                 }
-                binary |= isBinary(v);
-                lower |= hasLowerHex(b, i + 1, 2);
-                out.write(v);
-                i += 3;
-            } else if (c == '+') {
+            } else if (c == '+' && depth == 1) {
                 plus = true;
                 out.write(' ');
                 i++;
@@ -298,7 +341,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
         if (!binary || out.size() < 8) {
             return new Token(start, i, null, null);
         }
-        return new Token(start, i, new TextCodec(Kind.PERCENT, false, false, false, lower, plus, 0, 0, false),
+        return new Token(start, i, new TextCodec(Kind.PERCENT, false, false, depth, lower, plus, 0, 0, false),
                 out.toByteArray());
     }
 
@@ -306,7 +349,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
     private static Token base64Token(byte[] b, int start, boolean form, boolean join) {
         StringBuilder sb = new StringBuilder();
         int pads = 0;
-        boolean escaped = false;
+        int escaped = 0;            // 퍼센트 인코딩을 겹친 횟수
         boolean lower = false;
         boolean plain = true;       // 이스케이프, 줄바꿈, = 이 없음
         int lineLen = 0;
@@ -317,9 +360,11 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
         while (i < b.length) {
             int c = Bytes.u8(b, i);
             int size = 1;
+            int depth = 0;
             if (c == '%') {
-                c = hex(b, i + 1, 2);
-                size = 3;
+                depth = percentDepth(b, i);
+                c = escaped == 0 || escaped == depth ? percent(b, i, depth) : -1;
+                size = 1 + 2 * depth;
             } else if (c == '\\') {
                 int[] e = escape(b, i);
                 c = e[0];
@@ -347,14 +392,14 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
                 }
                 newline = nl[0];
                 lineStart = sb.length() + pads;
-                escaped |= b[i] == '%';
+                escaped = Math.max(escaped, nl[2]);
                 plain = false;
                 i += nl[1];
                 continue;
             }
-            if (size == 3) {
-                escaped = true;
-                lower |= hasLowerHex(b, i + 1, 2);
+            if (depth > 0) {
+                escaped = depth;
+                lower |= hasLowerHex(b, i + size - 2, 2);
             }
             plain &= size == 1 && c != '=';
             i += size;
@@ -376,7 +421,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
                 raw[k] = (byte) Integer.parseInt(s, 2 * k, 2 * k + 2, 16);
             }
             boolean lc = s.chars().anyMatch(c -> c >= 'a' && c <= 'f');
-            return new Token(start, i, new TextCodec(Kind.HEX, false, false, false, lc, false, 0, 0, false), raw);
+            return new Token(start, i, new TextCodec(Kind.HEX, false, false, 0, lc, false, 0, 0, false), raw);
         }
         boolean std = s.indexOf('+') >= 0 || s.indexOf('/') >= 0;
         boolean url = s.indexOf('-') >= 0 || s.indexOf('_') >= 0;
@@ -391,7 +436,11 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
             return none;
         }
         // 폼에서는 + 가 공백으로 읽히므로, 원본에 특수문자가 없었어도 다시 감쌀 때는 이스케이프한다
-        TextCodec codec = new TextCodec(Kind.BASE64, url || (noPad && !std), !noPad, escaped || form, lower, false,
+        // 몇 번 겹칠지는 바로 뒤의 이스케이프를 따른다
+        if (escaped == 0 && form) {
+            escaped = i < b.length && b[i] == '%' ? percentDepth(b, i) : 1;
+        }
+        TextCodec codec = new TextCodec(Kind.BASE64, url || (noPad && !std), !noPad, escaped, lower, false,
                 lineLen, newline, trailing);
         return new Token(start, i, codec, raw);
     }
@@ -404,18 +453,25 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, boolean escape, bo
         return i < b.length && (isB64(Bytes.u8(b, i)) || b[i] == '%' || b[i] == '\\');
     }
 
-    /** {종류, 길이} 또는 null */
+    /** {종류, 길이, 퍼센트 인코딩을 겹친 횟수} 또는 null */
     private static int[] newlineAt(byte[] b, int i) {
-        String[] forms = {"\r\n", "\n", "\\r\\n", "\\n", "%0D%0A", "%0d%0a", "%0A", "%0a"};
-        int[] kinds = {1, 2, 3, 4, 1, 1, 2, 2};
-        for (int f = 0; f < forms.length; f++) {
-            String s = forms[f];
+        if (b[i] == '%') {
+            int depth = percentDepth(b, i);
+            int size = 1 + 2 * depth;
+            int c = percent(b, i, depth);
+            if (c == '\r' && i + size < b.length && b[i + size] == '%' && percent(b, i + size, depth) == '\n') {
+                return new int[]{1, 2 * size, depth};
+            }
+            return c == '\n' ? new int[]{2, size, depth} : null;
+        }
+        for (int kind = 1; kind < NEWLINES.length; kind++) {
+            String s = NEWLINES[kind];
             boolean hit = i + s.length() <= b.length;
             for (int k = 0; hit && k < s.length(); k++) {
                 hit = b[i + k] == s.charAt(k);
             }
             if (hit) {
-                return new int[]{kinds[f], s.length()};
+                return new int[]{kind, s.length(), 0};
             }
         }
         return null;

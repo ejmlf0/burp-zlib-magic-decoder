@@ -462,6 +462,48 @@ class EngineTest {
         }
     }
 
+    /** 퍼센트 인코딩을 여러 번 겹친 값은 고친 뒤에도 같은 횟수로 겹친다. */
+    @Test
+    void repeatedlyUrlEncodedValues() {
+        Function<String, String> enc = v -> java.net.URLEncoder.encode(v, StandardCharsets.UTF_8);
+        Function<byte[], String> latin = v -> new String(v, StandardCharsets.ISO_8859_1);
+        for (byte[] c : List.of(zlib(TEXT), gzip(TEXT), deflate(TEXT, true))) {
+            List<Function<byte[], String>> forms = List.of(
+                    EngineTest::b64,
+                    v -> Base64.getMimeEncoder().encodeToString(v),
+                    v -> "{\"a b\":1,\"d\":\"" + b64(v) + "\"}",
+                    v -> "{\"이름\":\"홍길동\",\"d\":\"" + b64(v) + "\"}",
+                    v -> java.net.URLEncoder.encode(latin.apply(v), StandardCharsets.ISO_8859_1));
+            for (int f = 0; f < forms.size(); f++) {
+                for (int times = 2; times <= 3; times++) {
+                    int n = f == 4 ? times - 1 : times;     // 마지막 형식은 이미 한 번 인코딩한 값
+                    Function<byte[], String> wrap = forms.get(f);
+                    Function<byte[], byte[]> make = v -> {
+                        String s = wrap.apply(v);
+                        for (int i = 0; i < n; i++) {
+                            s = enc.apply(s);
+                        }
+                        return b("a=1&d=" + s + "&z=2");
+                    };
+                    byte[] body = make.apply(c);
+                    String name = "형식 " + f + ", " + times + "번";
+                    assertEquals(List.of(TEXT), plains(body, FORM), name);
+                    Segment s = engine.find(body, null, FORM).get(0);
+                    assertEquals(s.codec(), TextCodec.of(s.codec().id()), name);
+                    byte[] comp = Codec.compress(b(EDIT), s.stream().params());
+                    // ~ 와 * 는 인코더마다 표기가 달라서 푼 값으로 비교한다
+                    String want = latin.apply(make.apply(comp));
+                    String got = latin.apply(tab(body, FORM, 0, EDIT));
+                    for (int i = 0; i < times; i++) {
+                        want = java.net.URLDecoder.decode(want, StandardCharsets.ISO_8859_1);
+                        got = java.net.URLDecoder.decode(got, StandardCharsets.ISO_8859_1);
+                    }
+                    assertEquals(want, got, name);
+                }
+            }
+        }
+    }
+
     /** 넥사크로 SSV 는 제어문자(RS, US, ETX)로 값을 나누지만 텍스트다. */
     @Test
     void nexacroSsvIsText() {
@@ -480,7 +522,7 @@ class EngineTest {
     /** 첫 바이트가 %22 처럼 Base64 에도 바이너리에도 없는 글자여도 데이터의 시작이다. */
     @Test
     void percentEncodedDataMayStartWithSymbol() {
-        byte[] body = Bytes.concat(b("d="), new TextCodec(TextCodec.Kind.PERCENT, false, false, false, false, false, 0,
+        byte[] body = Bytes.concat(b("d="), new TextCodec(TextCodec.Kind.PERCENT, false, false, 1, false, false, 0,
                 0, false).encode(Bytes.concat(b("\"#"), u32(zlib(TEXT).length), zlib(TEXT))));
         Segment s = engine.find(body, null, FORM).get(0);
         assertEquals(TEXT, new String(s.plain(), StandardCharsets.UTF_8));
