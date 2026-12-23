@@ -536,6 +536,74 @@ class EngineTest {
         }
     }
 
+    /** 폼 값으로 보낸 JSON 처럼, 배열의 기호나 16진수의 구분자를 퍼센트 인코딩한 것 */
+    @Test
+    void urlEncodedByteArraysAndSeparatedHex() {
+        Function<String, String> enc = v -> java.net.URLEncoder.encode(v, StandardCharsets.UTF_8);
+        Function<String, String> lower = v -> v.replace("%2C", "%2c").replace("%3A", "%3a").replace("%5B", "%5b");
+        java.util.HexFormat colon = java.util.HexFormat.ofDelimiter(":");
+        List<Function<byte[], String>> forms = List.of(
+                v -> "d=" + enc.apply(Arrays.toString(v).replace(" ", "")) + "&z=1",
+                v -> "d=" + enc.apply(Arrays.toString(v)) + "&z=1",
+                v -> "d=" + enc.apply(Arrays.toString(v)).replace("+", "%20") + "&z=1",
+                v -> "p=" + enc.apply("{\"이름\":\"홍\",\"d\":" + Arrays.toString(v).replace(" ", "") + "}"),
+                v -> "d=" + lower.apply(enc.apply(Arrays.toString(v).replace(" ", ""))),
+                v -> "d=" + enc.apply(enc.apply(Arrays.toString(v).replace(" ", ""))),
+                v -> "d=" + enc.apply(colon.formatHex(v)) + "&z=1",
+                v -> "d=" + enc.apply(enc.apply(colon.withUpperCase().formatHex(v))),
+                v -> "d=" + java.util.HexFormat.ofDelimiter("%20").formatHex(v),
+                v -> "{\"d\":[ " + Arrays.toString(v).replace("[", "").replace("]", "") + " ]}");
+        for (byte[] c : List.of(zlib(TEXT), gzip(TEXT), deflate(TEXT, true))) {
+            for (Function<byte[], String> form : forms) {
+                byte[] body = b(form.apply(c));
+                String name = form.apply(Arrays.copyOf(c, 8));
+                assertEquals(List.of(TEXT), plains(body, FORM), name);
+                Segment s = engine.find(body, null, FORM).get(0);
+                assertEquals(s.codec(), TextCodec.of(s.codec().id()), name);
+                byte[] want = b(form.apply(Codec.compress(b(EDIT), s.stream().params())));
+                assertArrayEquals(want, tab(body, FORM, 0, EDIT), name);
+            }
+        }
+    }
+
+    /** 앞에 붙은 데이터 때문에 Base64 가 우연히 0x 로 시작해도 16진수로 보지 않는다. */
+    @Test
+    void base64MayStartWith0x() {
+        for (int k = 0; k < 16; k++) {
+            byte[] z = zlib(text(20 + k));
+            byte[] body = b(b64(Bytes.concat(raw(0xD3, 0x10 + k), u32(z.length), z)));
+            assertEquals("0x", new String(body, 0, 2, StandardCharsets.UTF_8));
+            assertEquals(List.of(text(20 + k)), plains(body, null));
+            byte[] out = Base64.getDecoder().decode(tab(body, null, 0, EDIT));
+            assertEquals(out.length - 6, Bytes.readUint(out, 2, 4, true));
+        }
+        byte[] hex = b("0x" + java.util.HexFormat.of().formatHex(zlib(TEXT)));
+        assertEquals(List.of(TEXT), plains(hex, null));
+        assertTrue(new String(tab(hex, null, 0, EDIT), StandardCharsets.UTF_8).startsWith("0x78"));
+    }
+
+    /** 앞 4KB 가 텍스트여도 뒤에 바이너리가 있으면 텍스트로 고치지 못하게 한다. */
+    @Test
+    void binaryAfterLongTextIsBinary() {
+        byte[] plain = Bytes.concat(b(text(600)), raw(0, 1, 2, 0xFF));
+        byte[] body = Codec.compress(plain, new Stream.Params(Format.ZLIB, 6, 7, null));
+        assertTrue(engine.find(body, null, null).get(0).binary());
+        assertFalse(engine.find(zlib(text(600)), null, null).get(0).binary());
+    }
+
+    /** 받아들이지 않은 raw deflate 도 탐색 한도를 쓴다. 아니면 크게 부푸는 값이 많은 본문에서 오래 걸린다. */
+    @Test
+    @Timeout(20)
+    void rejectedRawDeflateUsesBudget() {
+        byte[] bomb = Codec.compress(new byte[40 << 20], new Stream.Params(Format.DEFLATE, 9, 7, null));
+        for (byte[] v : List.of(bomb, Bytes.concat(bomb, raw(1)))) {
+            Codec.Budget budget = new Codec.Budget(Config.DEFAULT.maxWasted());
+            Codec.rawDeflate(v, Config.DEFAULT.maxDecoded(), budget);
+            byte[] body = b(("{\"d\":\"" + b64(v) + "\"}\n").repeat(200));
+            assertEquals(List.of(), plains(body, null));
+        }
+    }
+
     /** 넥사크로 SSV 는 제어문자(RS, US, ETX)로 값을 나누지만 텍스트다. */
     @Test
     void nexacroSsvIsText() {

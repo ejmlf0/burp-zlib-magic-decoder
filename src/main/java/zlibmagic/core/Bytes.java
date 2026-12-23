@@ -70,7 +70,15 @@ public final class Bytes {
      * 0x80 이상은 UTF-8 / EUC-KR / CP949 한글일 수 있으므로 텍스트로 본다.
      */
     public static boolean isBinary(byte[] b) {
-        int n = Math.min(b.length, BINARY_SAMPLE);
+        return isBinary(b, Math.min(b.length, BINARY_SAMPLE));
+    }
+
+    /** 앞부분만 텍스트이고 뒤에 바이너리가 이어지는 경우까지 본다. 텍스트로 고치면 깨지는지 판단할 때 쓴다. */
+    static boolean isBinaryAnywhere(byte[] b) {
+        return isBinary(b) || isBinary(b, b.length);
+    }
+
+    private static boolean isBinary(byte[] b, int n) {
         int ctrl = 0;
         boolean ssv = isSsv(b);
         for (int i = 0; i < n; i++) {

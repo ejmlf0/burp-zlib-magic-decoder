@@ -25,7 +25,7 @@ public record Segment(int index, int count, int start, int end, TextCodec codec,
     }
 
     public boolean binary() {
-        return Bytes.isBinary(stream.plain());
+        return Bytes.isBinaryAnywhere(stream.plain());
     }
 
     /** 끝이 잘려 앞부분만 풀렸는지. 고칠 수 없다. */

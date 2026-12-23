@@ -211,7 +211,11 @@ final class Codec {
             return null;
         }
         Inflated r = inflate(d, 0, true, maxOut, budget);
-        if (r == null || r.cut || r.consumed != d.length || r.plain.length == 0) {
+        if (r == null || r.cut) {
+            return null;
+        }
+        if (r.consumed != d.length || r.plain.length == 0) {
+            budget.left -= r.consumed + (long) r.plain.length;
             return null;
         }
         return new Stream(new Stream.Params(Format.DEFLATE, 6, 7, null), 0, d.length, r.plain, false);

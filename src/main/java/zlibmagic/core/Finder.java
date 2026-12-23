@@ -100,6 +100,9 @@ public final class Finder {
             if (s != null && s.plain().length >= MIN_BODY && Bytes.isText(s.plain(), false)) {
                 return List.of(s);
             }
+            if (s != null) {
+                budget.left -= s.len() + (long) s.plain().length;
+            }
         }
         return found;
     }

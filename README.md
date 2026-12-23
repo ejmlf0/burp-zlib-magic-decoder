@@ -46,7 +46,7 @@ HTTP 바디 안에 **zlib / gzip / deflate 압축 데이터**를 실어 보내�
 | 오탐 방지 | 시그니처만 보지 않고 끝까지 inflate. zlib은 Adler-32, gzip은 CRC32 검증 |
 | gzip | `1F 8B 08` + FEXTRA / FNAME / FCOMMENT / FHCRC 헤더 파싱. 재압축할 때 원본 헤더 유지 |
 | raw deflate | `Content-Encoding: deflate` 본문 전체가 한 스트림일 때. 텍스트로 감싼 데이터는 풀린 내용이 텍스트일 때만 |
-| 텍스트로 감싼 압축 | JSON, XML, 폼 값 안의 Base64(일반/URL-safe/줄바꿈), 16진수(`1f8b`, `1f:8b`), 퍼센트 인코딩, 바이트 배열(`[31,-117,...]`). 원본과 같은 방식으로 다시 감쌈 |
+| 텍스트로 감싼 압축 | JSON, XML, 폼 값 안의 Base64(일반/URL-safe/줄바꿈), 16진수(`1f8b`, `1f:8b`), 퍼센트 인코딩, 바이트 배열(`[31,-117,...]`). 폼 값처럼 퍼센트 인코딩한 것(`%5B31%2C-117...`, `1f%3A8b`)도 찾음. 원본과 같은 방식으로 다시 감쌈 |
 | 여러 개의 압축 데이터 | 바디 하나에서 최대 64개까지 탭의 목록에서 골라 편집 |
 | 끝이 잘린 데이터 | 체크섬이 없거나 중간에 끊긴 zlib / gzip은 풀린 앞부분만 탭에서 읽기 전용으로 표시. zlib은 풀린 내용이 텍스트일 때만 |
 | prefix/suffix 보존 | 압축 스트림 앞뒤의 비압축 데이터를 그대로 보관했다가 재압축 시 다시 붙임 |
@@ -72,13 +72,13 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 
 ### 1. JAR 준비
 
-[Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.0.2.jar`를 받거나 직접 빌드합니다. 빌드에는 JDK 17 이상이 필요합니다.
+[Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.0.3.jar`를 받거나 직접 빌드합니다. 빌드에는 JDK 17 이상이 필요합니다.
 
 ```
 ./gradlew jar          # Windows: gradlew.bat jar
 ```
 
-결과는 `build/libs/burp-zlib-magic-decoder-2.0.2.jar`입니다.
+결과는 `build/libs/burp-zlib-magic-decoder-2.0.3.jar`입니다.
 
 ### 2. 익스텐션 로드
 
@@ -87,7 +87,7 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 3. Output 탭에 아래 로그가 나오면 정상입니다.
 
 ```
-[Zlib Magic Decoder] 2.0.2 로드됨. 설정: Settings > Extensions > Zlib Magic Decoder
+[Zlib Magic Decoder] 2.0.3 로드됨. 설정: Settings > Extensions > Zlib Magic Decoder
 ```
 
 ### 3. 타깃을 Scope에 추가
@@ -322,6 +322,12 @@ Extensions의 Output/Errors 탭에 나옵니다. 경고가 나와도 익스텐�
 
 ## 동작 확인 기록
 
+### 2.0.2 (2026-12-23)
+
+- 환경: macOS, Burp Suite Community 2026.12.4, 로컬 테스트 서버
+- Proxy: 10가지 형식과 37MB JSON 두 건이 원본 바이트 그대로 도착
+- 화면: 37MB JSON 끝의 Base64 압축 데이터를 탭에서 고쳐 보내면 그 값만 다시 압축됨. 본문을 여는 데 걸리는 몇 초는 익스텐션을 꺼도 같음
+
 ### 2.0.1 (2026-12-22)
 
 - 환경: Linux, Burp Suite Community 2026.12.4, 로컬 테스트 서버
@@ -370,7 +376,7 @@ Burp 없이 디코딩, 재압축, 마커, 길이 필드, 텍스트로 감싼 데
 
 ## Python 버전
 
-1.x(Jython)의 마지막 코드는 [`legacy/`](legacy)에 있습니다. 더 이상 기능을 추가하지 않습니다. 1.x가 만든 `v=2` 마커가 붙은 Repeater 요청은 2.0.0에서도 보낼 수 있습니다. 단, `id=`가 있는 마커는 앞뒤 데이터가 이전 익스텐션의 메모리에만 있으므로 Proxy에서 새로 받아야 합니다.
+1.x(Jython)의 마지막 코드는 [`legacy/`](legacy)에 있습니다. 더 이상 기능을 추가하지 않습니다. 1.x가 만든 `v=2` 마커가 붙은 Repeater 요청은 2.x에서도 보낼 수 있습니다. 단, `id=`가 있는 마커는 앞뒤 데이터가 이전 익스텐션의 메모리에만 있으므로 Proxy에서 새로 받아야 합니다.
 
 ---
 

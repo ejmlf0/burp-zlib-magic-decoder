@@ -2,16 +2,17 @@ package zlibmagic.core;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * 압축 데이터를 텍스트로 감싼 방식. 원본의 표기 방식을 기억했다가 같은 방식으로 다시 감싼다.
  *
  * @param urlSafe  Base64 에서 -_ 를 쓰는지
  * @param padding  Base64 끝에 = 를 붙이는지
- * @param escape   퍼센트 인코딩을 겹친 횟수. 1 이면 %XX, 2 면 %25XX. Base64 에서는 + / = 와 줄바꿈에만 쓰고, 쓰지 않으면 0
+ * @param escape   퍼센트 인코딩을 겹친 횟수. 1 이면 %XX, 2 면 %25XX. Base64 에서는 + / = 와 줄바꿈에만, HEX 와 ARRAY 에서는
+ *                 구분자에만 쓰고, 쓰지 않으면 0
  * @param lower    HEX 와 %XX 에 소문자를 쓰는지
  * @param plus     퍼센트 인코딩에서 공백을 + 로 쓰는지
  * @param lineLen  Base64 한 줄 길이. 줄바꿈이 없으면 0
@@ -49,12 +50,12 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
         this(kind, urlSafe, padding, escape, lower, plus, lineLen, newline, trailing, (char) 0, false);
     }
 
-    private static TextCodec hex(boolean lower, char sep) {
-        return new TextCodec(Kind.HEX, false, false, 0, lower, false, 0, 0, false, sep, false);
+    private static TextCodec hex(boolean lower, int escape, char sep) {
+        return new TextCodec(Kind.HEX, false, false, escape, lower, false, 0, 0, false, sep, false);
     }
 
-    private static TextCodec array(char sep, boolean signed) {
-        return new TextCodec(Kind.ARRAY, false, false, 0, false, false, 0, 0, false, sep, signed);
+    private static TextCodec array(int escape, boolean lower, boolean plus, char sep, boolean signed) {
+        return new TextCodec(Kind.ARRAY, false, false, escape, lower, plus, 0, 0, false, sep, signed);
     }
 
     /** 바디 안에서 감싼 데이터로 보이는 구간. bytes 는 감싼 것을 벗긴 내용. 감싼 데이터가 아니면 codec 이 null */
@@ -63,8 +64,8 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
 
     String describe() {
         return switch (kind) {
-            case HEX -> "hex";
-            case ARRAY -> "bytes";
+            case HEX -> "url+".repeat(escape) + "hex";
+            case ARRAY -> "url+".repeat(escape) + "bytes";
             case PERCENT -> "url" + "+url".repeat(escape - 1);
             case BASE64 -> "url+".repeat(escape) + (urlSafe ? "base64url" : "base64");
         };
@@ -117,17 +118,19 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
         StringBuilder sb = new StringBuilder();
         switch (kind) {
             case HEX -> {
+                String between = sep == 0 ? "" : separator(sep);
                 for (byte b : data) {
-                    if (sep != 0 && sb.length() > 0) {
-                        sb.append(sep);
+                    if (sb.length() > 0) {
+                        sb.append(between);
                     }
                     hex(sb, b & 0xFF);
                 }
             }
             case ARRAY -> {
+                String between = separator(',') + (sep == 0 ? "" : plus ? "+" : separator(sep));
                 for (byte b : data) {
                     if (sb.length() > 0) {
-                        sb.append(sep == 0 ? "," : ", ");
+                        sb.append(between);
                     }
                     sb.append(signed ? b : b & 0xFF);
                 }
@@ -139,7 +142,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
                         sb.append(c);
                     } else if (c == ' ' && plus) {
                         // 한 번 더 인코딩하면 + 도 %2B 가 된다
-                        sb.append(escape == 1 ? "+" : "%" + "25".repeat(escape - 2) + "2B");
+                        sb.append(escape == 1 ? "+" : "%" + "25".repeat(escape - 2) + (lower ? "2b" : "2B"));
                     } else {
                         percent(sb, c);
                     }
@@ -179,6 +182,15 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
         return sb.toString().getBytes(StandardCharsets.ISO_8859_1);
     }
 
+    /** 바이트 사이의 글자. HEX 의 lower 는 바이트의 대소문자이므로 구분자는 보통 쓰는 대문자(%3A)로 한다. */
+    private String separator(char c) {
+        if (escape == 0) {
+            return "" + c;
+        }
+        String s = "%" + "25".repeat(escape - 1) + String.format("%02X", (int) c);
+        return lower && kind == Kind.ARRAY ? s.toLowerCase(Locale.ROOT) : s;
+    }
+
     private void percent(StringBuilder sb, char c) {
         hex(sb.append('%').append("25".repeat(escape - 1)), c);
     }
@@ -210,7 +222,10 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
                     pos = run;      // 일반 텍스트의 낱말. 대부분이 여기서 끝난다
                     continue;
                 }
-                Token list = body[pos] == '[' ? arrayToken(body, pos + 1) : separatedHexToken(body, pos);
+                Token list = arrayToken(body, pos);
+                if (list == null) {
+                    list = separatedHexToken(body, pos);
+                }
                 if (list != null) {
                     pos = list.end;
                     return list;
@@ -412,6 +427,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
                     i += 1 + 2 * depth;
                 } else if (depth > 1 && percent(b, i, depth - 1) == '+') {
                     plus = true;
+                    lower |= hasLowerHex(b, i + 2 * depth - 3, 2);
                     out.write(' ');
                     i += 2 * depth - 1;
                 } else {
@@ -435,12 +451,41 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
                 out.toByteArray());
     }
 
-    /** 숫자로 늘어놓은 바이트 배열. start 는 [ 다음 위치. 아니면 null */
-    private static Token arrayToken(byte[] b, int start) {
+    /** pos 의 글자. depth 가 0 이면 그대로, 아니면 그만큼 겹쳐 퍼센트 인코딩한 것. 그런 표기가 아니면 -1 */
+    private static int charAt(byte[] b, int pos, int depth) {
+        if (pos >= b.length) {
+            return -1;
+        }
+        return depth == 0 ? Bytes.u8(b, pos) : b[pos] == '%' ? percent(b, pos, depth) : -1;
+    }
+
+    /** depth 번 겹쳐 인코딩한 글자의 길이 */
+    private static int width(int depth) {
+        return depth == 0 ? 1 : 1 + 2 * depth;
+    }
+
+    /** pos 의 공백 길이. 없으면 0. 폼에서는 공백을 + 로도 쓴다. */
+    private static int spaceAt(byte[] b, int pos, int depth) {
+        return charAt(b, pos, depth) == ' ' ? width(depth) : depth == 1 && pos < b.length && b[pos] == '+' ? 1 : 0;
+    }
+
+    /** pos 의 [ 에서 시작하는, 숫자로 늘어놓은 바이트 배열. 퍼센트 인코딩했으면 %5B31%2C-117 처럼 된다. 아니면 null */
+    private static Token arrayToken(byte[] b, int pos) {
+        int depth = b[pos] == '%' ? percentDepth(b, pos) : 0;
+        if (charAt(b, pos, depth) != '[') {
+            return null;
+        }
+        int width = width(depth);
+        int start = pos + width;
+        for (int s; (s = spaceAt(b, start, depth)) > 0; ) {
+            start += s;
+        }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         boolean negative = false;
         boolean large = false;      // 128 이상
-        boolean space = false;
+        boolean lower = false;
+        int space = 0;
+        boolean plus = false;
         int i = start;
         while (true) {
             boolean minus = i < b.length && b[i] == '-';
@@ -449,42 +494,54 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
             while (i < b.length && i - first < 3 && b[i] >= '0' && b[i] <= '9') {
                 v = v * 10 + b[i++] - '0';
             }
-            if (i == first || i == b.length || v > (minus ? 128 : 255)) {
+            if (i == first || v > (minus ? 128 : 255)) {
                 return null;
             }
             negative |= minus;
             large |= !minus && v > 127;
             out.write(minus ? -v : v);
-            if (b[i] == ']') {
+            if (charAt(b, i, depth) != ',') {
                 break;
             }
-            boolean sp = i + 1 < b.length && b[i + 1] == ' ';
-            if (b[i] != ',' || (out.size() > 1 && sp != space)) {
+            lower |= depth > 0 && hasLowerHex(b, i + width - 2, 2);
+            i += width;
+            int sp = spaceAt(b, i, depth);
+            if (out.size() > 1 && sp != space) {
                 return null;
             }
             space = sp;
-            i += sp ? 2 : 1;
+            plus = sp > 0 && b[i] == '+';
+            i += sp;
         }
-        if (out.size() < MIN_ITEMS || (negative && large)) {
+        int close = i;
+        for (int s; (s = spaceAt(b, close, depth)) > 0; ) {
+            close += s;
+        }
+        if (charAt(b, close, depth) != ']' || out.size() < MIN_ITEMS || (negative && large)) {
             return null;
         }
-        return new Token(start, i, array(space ? ' ' : 0, negative), out.toByteArray());
+        return new Token(start, i, array(depth, lower, plus, space > 0 ? ' ' : 0, negative), out.toByteArray());
     }
 
     private static boolean separatedHexStarts(byte[] b, int pos) {
-        return pos + 2 < b.length && SEPS.indexOf(b[pos + 2]) >= 0 && hex(b, pos, 2) >= 0;
+        return pos + 2 < b.length && (b[pos + 2] == '%' || SEPS.indexOf(b[pos + 2]) >= 0) && hex(b, pos, 2) >= 0;
     }
 
-    /** 1f:8b:08 처럼 바이트 사이에 구분자가 있는 HEX. 아니면 null */
+    /** 1f:8b:08 이나 1f%3A8b%3A08 처럼 바이트 사이에 구분자가 있는 HEX. 아니면 null */
     private static Token separatedHexToken(byte[] b, int start) {
         if (!separatedHexStarts(b, start)) {
             return null;
         }
-        char sep = (char) b[start + 2];
+        int depth = b[start + 2] == '%' ? percentDepth(b, start + 2) : 0;
+        int sep = charAt(b, start + 2, depth);
+        if (sep < 0 || SEPS.indexOf(sep) < 0) {
+            return null;
+        }
+        int width = width(depth);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         boolean lower = false;
         int end = start;
-        for (int i = start; ; i += 3) {
+        for (int i = start; ; i += 2 + width) {
             int v = hex(b, i, 2);
             if (v < 0 || (i + 2 < b.length && isAlnum(Bytes.u8(b, i + 2)))) {
                 break;
@@ -492,11 +549,11 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
             out.write(v);
             lower |= hasLowerHex(b, i, 2);
             end = i + 2;
-            if (end >= b.length || b[end] != sep) {
+            if (charAt(b, end, depth) != sep) {
                 break;
             }
         }
-        return out.size() < MIN_ITEMS ? null : new Token(start, end, hex(lower, sep), out.toByteArray());
+        return out.size() < MIN_ITEMS ? null : new Token(start, end, hex(lower, depth, (char) sep), out.toByteArray());
     }
 
     /** Base64 또는 HEX 구간. 해석할 수 없으면 codec 이 null 이고 end 까지 건너뛰면 된다. */
@@ -565,19 +622,17 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
             return none;
         }
         String s = sb.toString();
-        if (plain && (s.startsWith("0x") || s.startsWith("0X"))) {
-            s = s.substring(2);
-            start += 2;
-            n -= 2;
-        }
-        if (plain && n % 2 == 0 && n >= 16) {
-            byte[] raw = new byte[n / 2];
+        int digits = s.startsWith("0x") || s.startsWith("0X") ? 2 : 0;      // 16진수가 아니면 0x 도 Base64 글자다
+        int len = n - digits;
+        if (plain && len % 2 == 0 && len >= 16) {
+            int from = start + digits;
+            byte[] raw = new byte[len / 2];
             int k = 0;
-            for (int v; k < raw.length && (v = hex(b, start + 2 * k, 2)) >= 0; k++) {
+            for (int v; k < raw.length && (v = hex(b, from + 2 * k, 2)) >= 0; k++) {
                 raw[k] = (byte) v;
             }
             if (k == raw.length) {
-                return new Token(start, i, hex(hasLowerHex(b, start, n), (char) 0), raw);
+                return new Token(from, i, hex(hasLowerHex(b, from, len), 0, (char) 0), raw);
             }
         }
         boolean std = s.indexOf('+') >= 0 || s.indexOf('/') >= 0;
