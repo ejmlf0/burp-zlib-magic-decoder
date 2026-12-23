@@ -13,6 +13,8 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import static zlibmagic.core.Text.t;
+
 /** Burp 와 무관한 디코딩/재압축 로직. 여러 스레드에서 함께 쓴다. */
 public final class Engine {
     public static final String MARKER = "X-Zlib-Decoder";
@@ -99,8 +101,11 @@ public final class Engine {
         if (!s.coversBody(body, contentType) && !cfg.autoDecodePartial()) {
             if (noticed.get("partial|" + request + "|" + endpoint) == null) {
                 noticed.put("partial|" + request + "|" + endpoint, true);
-                log.accept("압축 데이터가 " + (s.count() > 1 ? s.count() + "개" : "본문 일부")
-                        + "라서 자동으로 바꾸지 않음. Zlib Decoded 탭에서 보고 고칠 수 있습니다: " + endpoint);
+                log.accept(t((s.count() > 1 ? s.count() + " compressed items in the body"
+                        : "Only part of the body is compressed")
+                        + ", so it was not decoded automatically. View and edit it in the Zlib Decoded tab: ",
+                        "압축 데이터가 " + (s.count() > 1 ? s.count() + "개" : "본문 일부")
+                        + "라서 자동으로 바꾸지 않음. Zlib Decoded 탭에서 보고 고칠 수 있습니다: ") + endpoint);
             }
             return null;
         }
@@ -111,7 +116,8 @@ public final class Engine {
                 && ENCODINGS.contains(encoding.trim().toLowerCase(Locale.ROOT));
         String marker = marker(body, s, drop ? encoding.trim() : null, request, cfg);
         if (marker == null) {
-            warn.accept("앞뒤 데이터가 캐시 한도보다 커서 자동 디코딩 안 함 (원본 유지): " + endpoint);
+            warn.accept(t("Not decoded automatically (original kept), surrounding data exceeds the cache limit: ",
+                    "앞뒤 데이터가 캐시 한도보다 커서 자동 디코딩 안 함 (원본 유지): ") + endpoint);
             return null;
         }
         if (request) {
@@ -179,7 +185,8 @@ public final class Engine {
             if (m.get("id") != null) {
                 o = outers.get(m.get("id"));
                 if (o == null) {
-                    throw new Marker.Invalid("cache miss id=" + m.get("id") + " (Burp 재시작 또는 캐시 만료)");
+                    throw new Marker.Invalid("cache miss id=" + m.get("id")
+                            + t(" (Burp restarted or cache entry expired)", " (Burp 재시작 또는 캐시 만료)"));
                 }
             } else {
                 o = new Outer(m.getBytes("pre"), m.getBytes("suf"), m.getBytes("opre"), m.getBytes("osuf"));
@@ -233,11 +240,13 @@ public final class Engine {
             int index = e.getKey();
             List<Segment> found = find(out, encoding, contentType);
             if (index >= found.size()) {
-                throw new IllegalStateException("압축 데이터 " + (index + 1) + "번을 다시 찾을 수 없음");
+                throw new IllegalStateException(t("compressed item " + (index + 1) + " can no longer be found",
+                        "압축 데이터 " + (index + 1) + "번을 다시 찾을 수 없음"));
             }
             Segment s = found.get(index);
             if (s.cut()) {
-                throw new IllegalStateException("끝이 잘린 압축 데이터는 고칠 수 없음");
+                throw new IllegalStateException(t("truncated compressed data cannot be edited",
+                        "끝이 잘린 압축 데이터는 고칠 수 없음"));
             }
             if (!Arrays.equals(s.plain(), e.getValue())) {
                 out = s.rebuild(out, e.getValue(), config.get(),
@@ -283,13 +292,19 @@ public final class Engine {
             return;
         }
         noticed.put(key, true);
+        String where = endpoint + " (" + tool + ")";
         if (binary) {
-            warn.accept("압축을 풀 수 없는 바이너리 바디가 " + MARKER + " 헤더 없이 전송됨: " + endpoint + " (" + tool
-                    + "). 압축 스트림이 손상됐을 수 있습니다. Repeater에서 반복 전송했다면 Burp의 Character sets 설정이"
-                    + " UTF-8 고정인지 확인하세요 (README의 Burp Repeater 주의 사항).");
+            warn.accept(t("Binary body that cannot be decompressed was sent without the " + MARKER + " header: " + where
+                    + ". The compressed stream may be damaged. If you resent it from Repeater, check whether Burp's"
+                    + " Character sets setting is fixed to UTF-8 (see Burp Repeater caveats in the README).",
+                    "압축을 풀 수 없는 바이너리 바디가 " + MARKER + " 헤더 없이 전송됨: " + where
+                    + ". 압축 스트림이 손상됐을 수 있습니다. Repeater에서 반복 전송했다면 Burp의 Character sets 설정이"
+                    + " UTF-8 고정인지 확인하세요 (README의 Burp Repeater 주의 사항)."));
         } else {
-            warn.accept(MARKER + " 헤더 없이 평문 바디가 전송됨: " + endpoint + " (" + tool
-                    + "). 마커를 지웠다면 서버는 압축되지 않은 바디를 받습니다.");
+            warn.accept(t("Plaintext body was sent without the " + MARKER + " header: " + where
+                    + ". If you removed the marker, the server receives an uncompressed body.",
+                    MARKER + " 헤더 없이 평문 바디가 전송됨: " + where
+                    + ". 마커를 지웠다면 서버는 압축되지 않은 바디를 받습니다."));
         }
     }
 

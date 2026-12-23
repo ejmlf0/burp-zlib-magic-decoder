@@ -29,6 +29,8 @@ import java.util.List;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 
+import static zlibmagic.core.Text.t;
+
 /** "Zlib Decoded" 탭. 압축 데이터가 여러 개면 위쪽 목록에서 골라 본다. */
 abstract class DecodedTab implements ExtensionProvidedEditor {
     /** 화면이 멈춘 것으로 느끼지 않을 만큼만 기다린다. 대부분의 메시지는 이 안에 끝난다. */
@@ -98,7 +100,8 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
             }
             return last;
         } catch (RuntimeException e) {
-            api.logging().logToError("[" + Extension.NAME + "] 탭 디코딩 실패", e);
+            api.logging().logToError("[" + Extension.NAME + "] "
+                    + t("Could not decode the message for the tab", "탭 디코딩 실패"), e);
             return null;
         }
     }
@@ -108,7 +111,8 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
         try {
             return s == null ? List.of() : s.await(millis);
         } catch (RuntimeException e) {
-            api.logging().logToError("[" + Extension.NAME + "] 탭 디코딩 실패", e);
+            api.logging().logToError("[" + Extension.NAME + "] "
+                    + t("Could not decode the message for the tab", "탭 디코딩 실패"), e);
             return List.of();
         }
     }
@@ -133,7 +137,7 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
             return;
         }
         fill(null, List.of(), 0);
-        note("본문이 커서 압축 데이터를 찾는 중입니다.");
+        note(t("Large body. Searching for compressed data...", "본문이 커서 압축 데이터를 찾는 중입니다."));
         s.whenDone(() -> SwingUtilities.invokeLater(() -> {
             if (waiting != s) {
                 return;         // 그사이 다른 메시지를 열었다
@@ -142,7 +146,7 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
             List<Segment> done = result(s, 0);
             fill(s, done, keep);
             if (done.isEmpty()) {
-                note("압축 데이터가 없습니다.");
+                note(t("No compressed data found.", "압축 데이터가 없습니다."));
             }
         }));
     }
@@ -181,9 +185,13 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
         Segment s = found.get(index);
         text.setContents(ByteArray.byteArray(edits.getOrDefault(index, s.plain())));
         text.setEditable(editable && !s.binary() && !s.cut());
-        banner.setText(s.cut() ? "끝이 잘린 압축 데이터 (" + s.describe() + "). 풀린 앞부분만 보여 주며 읽기 전용입니다."
-                : s.binary() ? "바이너리 평문 감지 (" + s.describe()
-                + "). 텍스트로 고치면 바이트가 깨질 수 있어 읽기 전용입니다." : s.describe());
+        String d = s.describe();
+        banner.setText(s.cut() ? t("Truncated compressed data (" + d
+                        + "). Showing the part that could be decompressed, read-only.",
+                        "끝이 잘린 압축 데이터 (" + d + "). 풀린 앞부분만 보여 주며 읽기 전용입니다.")
+                : s.binary() ? t("Binary content (" + d
+                        + "). Read-only, because editing it as text could corrupt bytes.",
+                        "바이너리 평문 감지 (" + d + "). 텍스트로 고치면 바이트가 깨질 수 있어 읽기 전용입니다.") : d);
         banner.setVisible(s.binary() || s.count() == 1);    // 여러 개면 목록에 같은 내용이 보인다
     }
 
@@ -209,7 +217,8 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
         try {
             return engine.applyEdits(source.body, source.encoding, source.contentType, endpoint, edits);
         } catch (RuntimeException e) {
-            api.logging().logToError("[" + Extension.NAME + "] 탭에서 고친 내용을 반영하지 못함 (원본 유지)", e);
+            api.logging().logToError("[" + Extension.NAME + "] "
+                    + t("Could not apply the edit made in the tab (original kept)", "탭에서 고친 내용을 반영하지 못함 (원본 유지)"), e);
             return null;
         }
     }

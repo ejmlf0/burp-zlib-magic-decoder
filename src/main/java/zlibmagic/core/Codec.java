@@ -11,6 +11,8 @@ import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
+import static zlibmagic.core.Text.t;
+
 /** 압축 스트림 탐색, 해제, 재압축 */
 final class Codec {
     private static final int MIN_STREAM = 8;
@@ -236,7 +238,8 @@ final class Codec {
                 if (budget.left <= 0) {
                     if (found.isEmpty() && warn != null) {
                         warn.accept(budget.tooBig ? tooBig(cfg)
-                                : "압축 스트림 탐색 중단: 가짜 후보를 푸는 데 쓴 총량이 한도를 넘음 (offset " + i + ")");
+                                : t("Search stopped: too much data was spent on false candidates (offset " + i + ")",
+                                "압축 스트림 탐색 중단: 가짜 후보를 푸는 데 쓴 총량이 한도를 넘음 (offset " + i + ")"));
                     }
                     return found;
                 }
@@ -274,8 +277,10 @@ final class Codec {
     }
 
     private static String tooBig(Config cfg) {
-        return "압축을 푼 크기가 한도(" + cfg.maxDecoded() / Config.MB
-                + "MB)를 넘어 풀지 않음. 필요하면 설정의 압축 해제 한도를 늘리세요";
+        return t("Not decompressed: the result exceeds the limit (" + cfg.maxDecoded() / Config.MB
+                + "MB). Raise the decompression limit in the settings if needed",
+                "압축을 푼 크기가 한도(" + cfg.maxDecoded() / Config.MB
+                + "MB)를 넘어 풀지 않음. 필요하면 설정의 압축 해제 한도를 늘리세요");
     }
 
     static byte[] compress(byte[] plain, Stream.Params p) {

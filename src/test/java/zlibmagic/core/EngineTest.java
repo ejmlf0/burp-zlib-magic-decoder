@@ -194,7 +194,7 @@ class EngineTest {
         }
         body.writeBytes(bomb);
         assertNull(decode(body.toByteArray()));
-        assertTrue(warn.get(0).contains("탐색 중단"));
+        assertTrue(warn.get(0).contains("Search stopped"));
     }
 
     @Test
@@ -811,7 +811,7 @@ class EngineTest {
         byte[] body = Codec.compress(new byte[70 << 20], new Stream.Params(Format.ZLIB, 6, 7, null));
         assertNull(decode(body));
         assertEquals(1, warn.size());
-        assertTrue(warn.get(0).contains("64MB") && !warn.get(0).contains("가짜"), warn.get(0));
+        assertTrue(warn.get(0).contains("64MB") && !warn.get(0).contains("false candidates"), warn.get(0));
     }
 
     // ---------- 캐시 ----------

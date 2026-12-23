@@ -83,8 +83,8 @@ versions() {
     v=$(sed -n "s/^version = '\(.*\)'/\1/p" build.gradle)
     [ -n "$v" ] || { echo "build.gradle 에서 버전을 찾지 못함"; return 1; }
     grep -qF "## $v " CHANGELOG.md || { echo "CHANGELOG.md 에 $v 항목이 없음"; return 1; }
-    bad=$(grep -noE 'burp-zlib-magic-decoder-[0-9][0-9.]*[0-9]\.jar' README.md | grep -vF -- "-$v.jar")
-    [ -z "$bad" ] || { echo "README.md 의 JAR 버전이 $v 가 아님:"; echo "$bad"; return 1; }
+    bad=$(grep -noE 'burp-zlib-magic-decoder-[0-9][0-9.]*[0-9]\.jar' README.md README.ko.md | grep -vF -- "-$v.jar")
+    [ -z "$bad" ] || { echo "README 의 JAR 버전이 $v 가 아님:"; echo "$bad"; return 1; }
 }
 
 step "Java 테스트와 JAR 빌드" java_tests

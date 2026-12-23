@@ -6,6 +6,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.zip.CRC32;
 
+import static zlibmagic.core.Text.t;
+
 /** 마커 헤더 값의 필드 목록. 맨 뒤에 앞 내용의 CRC32 를 붙인다. */
 final class Marker {
     private final Map<String, String> fields = new LinkedHashMap<>();
@@ -58,11 +60,11 @@ final class Marker {
     static Marker parse(String value) throws Invalid {
         int at = value.lastIndexOf("; crc=");
         if (at < 0) {
-            throw new Invalid("checksum missing (헤더 값이 변조/손상됨)");
+            throw new Invalid("checksum missing " + t("(header value modified or damaged)", "(헤더 값이 변조/손상됨)"));
         }
         String body = value.substring(0, at).trim();
         if (!crc(body).equals(value.substring(at + 6).trim())) {
-            throw new Invalid("checksum mismatch (헤더 값이 변조/손상됨)");
+            throw new Invalid("checksum mismatch " + t("(header value modified or damaged)", "(헤더 값이 변조/손상됨)"));
         }
         Marker m = new Marker();
         for (String part : body.split(";")) {

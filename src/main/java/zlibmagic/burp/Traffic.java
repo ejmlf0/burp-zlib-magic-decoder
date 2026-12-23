@@ -17,6 +17,8 @@ import burp.api.montoya.proxy.http.ProxyRequestToBeSentAction;
 import zlibmagic.core.Config;
 import zlibmagic.core.Engine;
 
+import static zlibmagic.core.Text.t;
+
 /** Proxy 에 들어온 요청은 평문으로 바꾸고, 어느 툴에서든 나가는 요청은 마커를 보고 다시 압축한다. */
 final class Traffic implements ProxyRequestHandler, HttpHandler {
     private final Engine engine;
@@ -42,7 +44,8 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
                 return ProxyRequestReceivedAction.continueWith(plain);
             }
         } catch (RuntimeException e) {
-            out.logToError("[" + Extension.NAME + "] 요청 디코딩 실패 (원본 유지)", e);
+            out.logToError("[" + Extension.NAME + "] "
+                    + t("Could not decode the request (original kept)", "요청 디코딩 실패 (원본 유지)"), e);
         }
         return ProxyRequestReceivedAction.continueWith(r);
     }
@@ -59,7 +62,7 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
             return null;
         }
         HttpRequest q = d.dropEncoding() ? r.withRemovedHeader(Http.ENCODING) : r;
-        debug(cfg, "요청 디코딩: " + d.describe());
+        debug(cfg, t("Request decoded: ", "요청 디코딩: ") + d.describe());
         return q.withBody(ByteArray.byteArray(d.plain())).withAddedHeader(Engine.MARKER, d.marker());
     }
 
@@ -79,7 +82,7 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
                             Http.header(r, Http.TYPE), Http.endpoint(r), r.toolSource().toolType().toolName());
                 }
             } catch (RuntimeException e) {
-                out.logToError("[" + Extension.NAME + "] 요청 확인 실패", e);
+                out.logToError("[" + Extension.NAME + "] " + t("Could not check the request", "요청 확인 실패"), e);
             }
             return RequestToBeSentAction.continueWith(r);
         }
@@ -97,8 +100,9 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
         String endpoint = Http.endpoint(r);
         Engine.Encoded e = engine.encode(r.body().getBytes(), marker, endpoint);
         if (e.error() != null) {
-            String s = "[" + Extension.NAME + "] WARN 마커가 올바르지 않아 다시 압축하지 않고 평문 그대로 전송: "
-                    + e.error() + " (" + endpoint + ")";
+            String s = "[" + Extension.NAME + "] WARN "
+                    + t("Invalid marker, so the body was sent as plaintext without recompression: ",
+                    "마커가 올바르지 않아 다시 압축하지 않고 평문 그대로 전송: ") + e.error() + " (" + endpoint + ")";
             out.logToOutput(s);
             out.logToError(s);
             return RequestToBeSentAction.continueWith(q);
@@ -107,7 +111,8 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
         if (e.encoding() != null && Http.header(q, Http.ENCODING) == null) {
             q = q.withAddedHeader(Http.ENCODING, e.encoding());
         }
-        debug(engine.config(), "요청 재압축: " + r.body().length() + " -> " + e.body().length + " bytes");
+        debug(engine.config(), t("Request recompressed: ", "요청 재압축: ")
+                + r.body().length() + " -> " + e.body().length + " bytes");
         return RequestToBeSentAction.continueWith(q);
     }
 
@@ -120,7 +125,8 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
                 return ResponseReceivedAction.continueWith(plain);
             }
         } catch (RuntimeException e) {
-            out.logToError("[" + Extension.NAME + "] 응답 디코딩 실패 (원본 유지)", e);
+            out.logToError("[" + Extension.NAME + "] "
+                    + t("Could not decode the response (original kept)", "응답 디코딩 실패 (원본 유지)"), e);
         }
         return ResponseReceivedAction.continueWith(r);
     }
@@ -138,7 +144,7 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
             return null;
         }
         HttpResponse q = d.dropEncoding() ? r.withRemovedHeader(Http.ENCODING) : r;
-        debug(cfg, "응답 디코딩: " + d.describe());
+        debug(cfg, t("Response decoded: ", "응답 디코딩: ") + d.describe());
         return q.withBody(ByteArray.byteArray(d.plain())).withAddedHeader(Engine.MARKER, d.marker());
     }
 }

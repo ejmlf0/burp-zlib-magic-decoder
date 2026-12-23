@@ -175,7 +175,7 @@ class DecodedTabTest {
         assertTrue(tab.isEnabledFor(message(r)));
         tab.setRequestResponse(message(r));
         assertTrue(System.nanoTime() - start < 5_000_000_000L);
-        assertTrue(banner().contains("찾는 중"), banner());
+        assertTrue(banner().contains("Searching"), banner());
         assertFalse(editable);
         assertSame(r, tab.getRequest());
 
@@ -194,7 +194,7 @@ class DecodedTabTest {
         assertTrue(tab.isEnabledFor(message(r)));
         tab.setRequestResponse(message(r));
         finishSearch();
-        assertEquals("압축 데이터가 없습니다.", banner());
+        assertEquals("No compressed data found.", banner());
         assertSame(r, tab.getRequest());
     }
 

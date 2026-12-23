@@ -8,6 +8,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
 
+import static zlibmagic.core.Text.t;
+
 /** prefix 안에서 압축/평문 길이와 값이 일치하는 정수 필드를 찾아 새 길이로 바꾼다. */
 final class LengthFields {
     /** 대조할 요청이 없을 때, 이보다 작은 값은 우연일 수 있어 무시 */
@@ -26,7 +28,8 @@ final class LengthFields {
     }
 
     enum Kind {
-        COMPRESSED("압축 길이"), PLAIN("평문 길이"), UNCLEAR("압축/평문 길이 구분 불가");
+        COMPRESSED(t("compressed length", "압축 길이")), PLAIN(t("plaintext length", "평문 길이")),
+        UNCLEAR(t("compressed or plaintext length, unclear which", "압축/평문 길이 구분 불가"));
 
         final String label;
 
@@ -72,8 +75,8 @@ final class LengthFields {
         }
 
         String describe() {
-            return "offset " + pos + ", " + size + "바이트 " + (big ? "big-endian" : "little-endian") + ", "
-                    + kind.label + (confirmed ? ", 다른 요청과 대조함" : "");
+            return "offset " + pos + ", " + size + t("-byte ", "바이트 ") + (big ? "big-endian" : "little-endian") + ", "
+                    + kind.label + (confirmed ? t(", confirmed with other requests", ", 다른 요청과 대조함") : "");
         }
     }
 
@@ -192,17 +195,21 @@ final class LengthFields {
                 continue;
             }
             if (after >= 1L << (8 * f.size)) {
-                log.accept("길이 필드 갱신 안 함, 새 길이 " + after + " 이 필드 크기를 넘음 (" + f.describe() + ")");
+                log.accept(t("Length field not updated, new length " + after + " does not fit (",
+                        "길이 필드 갱신 안 함, 새 길이 " + after + " 이 필드 크기를 넘음 (") + f.describe() + ")");
                 continue;
             }
             Bytes.writeUint(out, f.pos, f.size, f.big, after);
-            log.accept("길이 필드 갱신: " + before + " -> " + after + " (" + f.describe() + ")");
+            log.accept(t("Length field updated: ", "길이 필드 갱신: ") + before + " -> " + after
+                    + " (" + f.describe() + ")");
         }
         for (Field f : r.unclear) {
-            log.accept("길이 필드 갱신 안 함, 필드를 확정할 수 없음 (" + f.describe() + ")");
+            log.accept(t("Length field not updated, ambiguous match (",
+                    "길이 필드 갱신 안 함, 필드를 확정할 수 없음 (") + f.describe() + ")");
         }
         for (Field f : r.rejected) {
-            log.accept("길이 필드 갱신 안 함, 길이와 값이 같지만 다른 요청에서는 맞지 않음 (" + f.describe() + ")");
+            log.accept(t("Length field not updated, the value matches here but not in other requests (",
+                    "길이 필드 갱신 안 함, 길이와 값이 같지만 다른 요청에서는 맞지 않음 (") + f.describe() + ")");
         }
         return out;
     }

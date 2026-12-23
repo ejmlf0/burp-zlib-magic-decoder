@@ -8,6 +8,8 @@ import zlibmagic.core.Engine;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import static zlibmagic.core.Text.t;
+
 public final class Extension implements BurpExtension {
     static final String NAME = "Zlib Magic Decoder";
 
@@ -38,7 +40,7 @@ public final class Extension implements BurpExtension {
             engine.clear();
         });
         String version = Extension.class.getPackage().getImplementationVersion();
-        out.logToOutput("[" + NAME + "] " + (version == null ? "" : version + " ") + "로드됨. 설정: Settings > Extensions > "
-                + NAME);
+        out.logToOutput("[" + NAME + "] " + (version == null ? "" : version + " ")
+                + t("loaded. Settings: ", "로드됨. 설정: ") + "Settings > Extensions > " + NAME);
     }
 }
