@@ -5,6 +5,9 @@ import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.logging.Logging;
 import zlibmagic.core.Engine;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 public final class Extension implements BurpExtension {
     static final String NAME = "Zlib Magic Decoder";
 
@@ -19,13 +22,21 @@ public final class Extension implements BurpExtension {
                     out.logToOutput("[" + NAME + "] WARN " + s);
                     out.logToError("[" + NAME + "] WARN " + s);
                 });
+        ExecutorService pool = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, NAME);
+            t.setDaemon(true);
+            return t;
+        });
         Traffic traffic = new Traffic(engine, out);
         api.userInterface().registerSettingsPanel(settings.panel());
         api.proxy().registerRequestHandler(traffic);
         api.http().registerHttpHandler(traffic);
-        api.userInterface().registerHttpRequestEditorProvider(c -> new DecodedTab.Request(api, engine, c));
-        api.userInterface().registerHttpResponseEditorProvider(c -> new DecodedTab.Response(api, engine, c));
-        api.extension().registerUnloadingHandler(engine::clear);
+        api.userInterface().registerHttpRequestEditorProvider(c -> new DecodedTab.Request(api, engine, pool, c));
+        api.userInterface().registerHttpResponseEditorProvider(c -> new DecodedTab.Response(api, engine, pool, c));
+        api.extension().registerUnloadingHandler(() -> {
+            pool.shutdownNow();
+            engine.clear();
+        });
         String version = Extension.class.getPackage().getImplementationVersion();
         out.logToOutput("[" + NAME + "] " + (version == null ? "" : version + " ") + "로드됨. 설정: Settings > Extensions > "
                 + NAME);

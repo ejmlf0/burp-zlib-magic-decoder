@@ -31,9 +31,18 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
     private static final int MIN_LINE = 60;
     private static final int MAX_ESCAPE = 3;
     private static final int MIN_ITEMS = 8;
+    /** 퍼센트 인코딩에서 그대로 두는 글자 가운데 Base64 에 없는 것 */
+    private static final String PERCENT_TEXT = ".~!*'()";
+    private static final boolean[] B64 = new boolean[0x80];
     private static final String KINDS = "bhpa";
     private static final String SEPS = ":- ";
     private static final String SEP_FLAGS = "cmw";
+
+    static {
+        for (int c = 0; c < B64.length; c++) {
+            B64[c] = isAlnum(c) || "+/-_".indexOf(c) >= 0;
+        }
+    }
 
     TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolean lower, boolean plus,
               int lineLen, int newline, boolean trailing) {
@@ -196,6 +205,11 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
         /** 다음 구간. 없으면 null */
         Token next() {
             while (pos < body.length) {
+                int run = plainRun(body, pos);
+                if (run > pos && run - pos < MIN_TOKEN && !continuesToken(run) && !separatedHexStarts(body, pos)) {
+                    pos = run;      // 일반 텍스트의 낱말. 대부분이 여기서 끝난다
+                    continue;
+                }
                 Token list = body[pos] == '[' ? arrayToken(body, pos + 1) : separatedHexToken(body, pos);
                 if (list != null) {
                     pos = list.end;
@@ -250,6 +264,22 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
             }
         }
 
+        /**
+         * 짧은 낱말 뒤의 글자 때문에 감싼 데이터가 더 길어질 수 있는지. 퍼센트 인코딩한 구간은 다른 기호로도
+         * 이어지므로, 그 구간이 아닌 것을 아는 곳에서만 낱말로 끝난 것으로 본다.
+         */
+        private boolean continuesToken(int i) {
+            if (i == body.length) {
+                return false;
+            }
+            int c = Bytes.u8(body, i);
+            if (c == '\\') {
+                int v = escape(body, i)[0];
+                return isB64(v) || v == '=';
+            }
+            return c == '%' || c == '=' || (i >= noPercent && PERCENT_TEXT.indexOf(c) >= 0);
+        }
+
         /** 감싼 데이터의 일부가 아닌 글자나 이스케이프의 길이. 데이터가 시작할 수 있는 위치면 0 */
         private int skip() {
             int c = Bytes.u8(body, pos);
@@ -287,11 +317,19 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
     }
 
     private static boolean isB64(int c) {
-        return isAlnum(c) || c == '+' || c == '/' || c == '-' || c == '_';
+        return c >= 0 && c < 0x80 && B64[c];
     }
 
     private static boolean isAlnum(int c) {
         return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    }
+
+    /** pos 부터 이어지는 Base64 글자의 끝 */
+    private static int plainRun(byte[] b, int pos) {
+        while (pos < b.length && b[pos] >= 0 && B64[b[pos]]) {
+            pos++;
+        }
+        return pos;
     }
 
     private static int hex(byte[] b, int pos, int digits) {
@@ -339,6 +377,13 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
 
     /** 바이너리를 그대로 퍼센트 인코딩한 구간. 바이너리 바이트가 없으면 codec 이 null */
     private static Token percentToken(byte[] b, int start) {
+        int text = start;
+        while (text < b.length && b[text] != '/' && (isB64(b[text]) || PERCENT_TEXT.indexOf(b[text]) >= 0)) {
+            text++;
+        }
+        if (text == b.length || b[text] != '%') {
+            return new Token(start, text, null, null);      // % 가 없으면 바이너리도 없다
+        }
         Token once = percentToken(b, start, 1);
         for (int depth = 2; depth <= MAX_ESCAPE && once.codec == null; depth++) {
             // 겹쳐 인코딩했으면 값 전체가 같은 방식이어야 한다
@@ -426,9 +471,13 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
         return new Token(start, i, array(space ? ' ' : 0, negative), out.toByteArray());
     }
 
+    private static boolean separatedHexStarts(byte[] b, int pos) {
+        return pos + 2 < b.length && SEPS.indexOf(b[pos + 2]) >= 0 && hex(b, pos, 2) >= 0;
+    }
+
     /** 1f:8b:08 처럼 바이트 사이에 구분자가 있는 HEX. 아니면 null */
     private static Token separatedHexToken(byte[] b, int start) {
-        if (hex(b, start, 2) < 0 || start + 2 >= b.length || SEPS.indexOf(b[start + 2]) < 0) {
+        if (!separatedHexStarts(b, start)) {
             return null;
         }
         char sep = (char) b[start + 2];
@@ -461,7 +510,8 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
         int newline = 0;
         int lineStart = 0;
         boolean trailing = false;
-        int i = start;
+        int i = plainRun(b, start);     // 한 글자씩 보지 않고 한꺼번에 옮긴다
+        sb.append(new String(b, start, i - start, StandardCharsets.ISO_8859_1));
         while (i < b.length) {
             int c = Bytes.u8(b, i);
             int size = 1;
@@ -520,13 +570,15 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
             start += 2;
             n -= 2;
         }
-        if (plain && n % 2 == 0 && n >= 16 && s.chars().allMatch(c -> Character.digit(c, 16) >= 0)) {
+        if (plain && n % 2 == 0 && n >= 16) {
             byte[] raw = new byte[n / 2];
-            for (int k = 0; k < raw.length; k++) {
-                raw[k] = (byte) Integer.parseInt(s, 2 * k, 2 * k + 2, 16);
+            int k = 0;
+            for (int v; k < raw.length && (v = hex(b, start + 2 * k, 2)) >= 0; k++) {
+                raw[k] = (byte) v;
             }
-            boolean lc = s.chars().anyMatch(c -> c >= 'a' && c <= 'f');
-            return new Token(start, i, hex(lc, (char) 0), raw);
+            if (k == raw.length) {
+                return new Token(start, i, hex(hasLowerHex(b, start, n), (char) 0), raw);
+            }
         }
         boolean std = s.indexOf('+') >= 0 || s.indexOf('/') >= 0;
         boolean url = s.indexOf('-') >= 0 || s.indexOf('_') >= 0;

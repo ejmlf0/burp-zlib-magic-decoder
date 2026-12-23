@@ -28,13 +28,35 @@ final class Codec {
     }
 
     /** 바디 하나를 탐색하면서 실패한 후보에 쓴 총량(입력 + 출력)의 한도와, 실패한 후보에서 알게 된 것 */
-    static final class Budget {
+    static final class Budget implements AutoCloseable {
+        private final byte[] buf = new byte[16384];
+        private final Inflater[] inflaters = new Inflater[2];
         long left;
         boolean tooBig;     // 압축 해제 한도를 넘은 후보가 있었는지
         Stream cut;         // 끝이 잘린 첫 후보
 
         Budget(long limit) {
             left = limit;
+        }
+
+        /** 후보마다 새로 만들면 느려서 다시 쓴다. */
+        private Inflater inflater(boolean nowrap) {
+            int k = nowrap ? 1 : 0;
+            if (inflaters[k] == null) {
+                inflaters[k] = new Inflater(nowrap);
+            } else {
+                inflaters[k].reset();
+            }
+            return inflaters[k];
+        }
+
+        @Override
+        public void close() {
+            for (Inflater inf : inflaters) {
+                if (inf != null) {
+                    inf.end();
+                }
+            }
         }
     }
 
@@ -43,11 +65,11 @@ final class Codec {
 
     /** 데이터가 끝날 때까지 오류가 없었으면 cut 으로 돌려준다. 그 밖의 실패는 null */
     private static Inflated inflate(byte[] data, int off, boolean nowrap, long maxOut, Budget budget) {
-        Inflater inf = new Inflater(nowrap);
+        Inflater inf = budget.inflater(nowrap);
         try {
             inf.setInput(data, off, data.length - off);
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[16384];
+            byte[] buf = budget.buf;
             while (!inf.finished()) {
                 int n = inf.inflate(buf);
                 out.write(buf, 0, n);
@@ -66,8 +88,6 @@ final class Codec {
         } catch (DataFormatException e) {
             budget.left -= cost(inf);
             return null;
-        } finally {
-            inf.end();
         }
     }
 
@@ -175,9 +195,19 @@ final class Codec {
         };
     }
 
+    /** 첫 블록 헤더가 올바른지. 아닌 데이터를 풀어 보지 않고 걸러낸다. */
+    private static boolean deflateStarts(byte[] d) {
+        return switch ((d[0] >> 1) & 3) {
+            case 0 -> Bytes.readUint(d, 1, 2, false) == (Bytes.readUint(d, 3, 2, false) ^ 0xFFFF);
+            case 1 -> true;
+            case 2 -> (Bytes.u8(d, 0) >> 3) <= 29 && (d[1] & 0x1F) <= 29;      // HLIT, HDIST
+            default -> false;
+        };
+    }
+
     /** 헤더도 체크섬도 없으므로 데이터 전체가 정확히 한 스트림일 때만 인정한다. */
     static Stream rawDeflate(byte[] d, long maxOut, Budget budget) {
-        if (d.length < MIN_STREAM) {
+        if (d.length < MIN_STREAM || !deflateStarts(d)) {
             return null;
         }
         Inflated r = inflate(d, 0, true, maxOut, budget);

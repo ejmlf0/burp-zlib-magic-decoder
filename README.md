@@ -72,13 +72,13 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 
 ### 1. JAR 준비
 
-[Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.0.1.jar`를 받거나 직접 빌드합니다. 빌드에는 JDK 17 이상이 필요합니다.
+[Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.0.2.jar`를 받거나 직접 빌드합니다. 빌드에는 JDK 17 이상이 필요합니다.
 
 ```
 ./gradlew jar          # Windows: gradlew.bat jar
 ```
 
-결과는 `build/libs/burp-zlib-magic-decoder-2.0.1.jar`입니다.
+결과는 `build/libs/burp-zlib-magic-decoder-2.0.2.jar`입니다.
 
 ### 2. 익스텐션 로드
 
@@ -87,7 +87,7 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 3. Output 탭에 아래 로그가 나오면 정상입니다.
 
 ```
-[Zlib Magic Decoder] 2.0.1 로드됨. 설정: Settings > Extensions > Zlib Magic Decoder
+[Zlib Magic Decoder] 2.0.2 로드됨. 설정: Settings > Extensions > Zlib Magic Decoder
 ```
 
 ### 3. 타깃을 Scope에 추가
@@ -103,6 +103,7 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 압축 바디가 탐지된 메시지에는 Request/Response 뷰어에 **`Zlib Decoded`** 탭이 생깁니다.
 
 - 평문 확인, 검색, 복사 가능
+- 본문이 아주 크면 탭을 먼저 보이고 백그라운드에서 찾습니다. 다 찾으면 평문이 나오고, 없으면 `압축 데이터가 없습니다`로 바뀝니다.
 - 탭 위쪽에 포맷, 위치, 압축 전후 크기가 표시됩니다. 압축 데이터가 여러 개면 목록에서 고릅니다. 여러 개를 고친 뒤 한 번에 전송해도 됩니다.
 - 평문이 **바이너리**(NUL 포함 또는 제어문자 비율 5% 이상)로 판정되면 탭이 **읽기 전용**으로 바뀌고 경고 배너가 뜹니다. 텍스트 에디터로 저장하면서 바이트가 깨지는 것을 막기 위해서입니다.
 - 텍스트를 건드렸더라도 바이트가 원본과 같으면(문자셋 왕복만 일어난 경우) 원본 요청을 그대로 둡니다.

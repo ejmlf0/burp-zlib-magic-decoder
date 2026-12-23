@@ -215,6 +215,11 @@ public final class Engine {
         return Finder.find(body, encoding, contentType, config.get(), null);
     }
 
+    /** find 와 같지만 스레드를 인터럽트하면 중간에 멈춘다. 그때의 결과는 버려야 한다. */
+    public List<Segment> search(byte[] body, String encoding, String contentType, Config cfg) {
+        return Finder.find(body, encoding, contentType, cfg, null, () -> Thread.currentThread().isInterrupted());
+    }
+
     /**
      * 탭에서 고친 평문들을 바디에 반영한다. 뒤쪽부터 고쳐서 앞쪽 데이터의 순서가 바뀌지 않게 한다.
      *

@@ -3,6 +3,7 @@ package zlibmagic.core;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /** 바디에서 압축 데이터를 모두 찾는다. */
@@ -21,11 +22,23 @@ public final class Finder {
      */
     public static List<Segment> find(byte[] body, String encoding, String contentType, Config cfg,
                                      Consumer<String> warn) {
-        List<Segment> out = new ArrayList<>();
+        return find(body, encoding, contentType, cfg, warn, () -> false);
+    }
+
+    /** @param stop 참이 되면 텍스트 안을 찾는 것을 멈춘다. 그때의 결과는 버려야 한다 */
+    static List<Segment> find(byte[] body, String encoding, String contentType, Config cfg, Consumer<String> warn,
+                              BooleanSupplier stop) {
         if (body.length < MIN_BODY) {
-            return out;
+            return new ArrayList<>();
         }
-        Codec.Budget budget = new Codec.Budget(cfg.maxWasted());
+        try (Codec.Budget budget = new Codec.Budget(cfg.maxWasted())) {
+            return find(body, encoding, contentType, cfg, budget, warn, stop);
+        }
+    }
+
+    private static List<Segment> find(byte[] body, String encoding, String contentType, Config cfg,
+                                      Codec.Budget budget, Consumer<String> warn, BooleanSupplier stop) {
+        List<Segment> out = new ArrayList<>();
         add(out, 0, body.length, null, body, Codec.scan(body, cfg, budget, warn));
         List<Segment> cut = new ArrayList<>();
         addCut(cut, 0, body.length, null, body, budget);
@@ -36,7 +49,7 @@ public final class Finder {
             }
         }
         if (out.isEmpty() && cfg.textWrapped() && !Bytes.isBinary(body)) {
-            findWrapped(out, cut, body, contentType, cfg, budget, warn);
+            findWrapped(out, cut, body, contentType, cfg, budget, warn, stop);
         }
         if (out.isEmpty()) {
             out = cut;
@@ -51,13 +64,14 @@ public final class Finder {
     }
 
     private static void findWrapped(List<Segment> out, List<Segment> cut, byte[] body, String contentType, Config cfg,
-                                    Codec.Budget budget, Consumer<String> warn) {
+                                    Codec.Budget budget, Consumer<String> warn, BooleanSupplier stop) {
         boolean form = contentType != null
                 && contentType.toLowerCase(Locale.ROOT).startsWith("application/x-www-form-urlencoded");
         long left = cfg.maxDecoded();
         TextCodec.Scanner scanner = new TextCodec.Scanner(body, form);
         TextCodec.Token t;
-        while (out.size() < MAX_SEGMENTS && budget.left > 0 && left > 0 && (t = scanner.next()) != null) {
+        while (out.size() < MAX_SEGMENTS && budget.left > 0 && left > 0 && !stop.getAsBoolean()
+                && (t = scanner.next()) != null) {
             budget.cut = null;
             TextCodec.Token first = scanner.firstLine(t);
             List<Stream> streams = first == null ? List.of() : streams(first.bytes(), left, cfg, budget, warn);

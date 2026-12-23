@@ -13,7 +13,6 @@ import burp.api.montoya.ui.editor.extension.EditorMode;
 import burp.api.montoya.ui.editor.extension.ExtensionProvidedEditor;
 import burp.api.montoya.ui.editor.extension.ExtensionProvidedHttpRequestEditor;
 import burp.api.montoya.ui.editor.extension.ExtensionProvidedHttpResponseEditor;
-import zlibmagic.core.Config;
 import zlibmagic.core.Engine;
 import zlibmagic.core.Segment;
 
@@ -21,41 +20,44 @@ import javax.swing.BorderFactory;
 import javax.swing.JComboBox;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
+import javax.swing.SwingUtilities;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.util.Arrays;
 import java.util.List;
 import java.util.TreeMap;
+import java.util.concurrent.ExecutorService;
 
 /** "Zlib Decoded" 탭. 압축 데이터가 여러 개면 위쪽 목록에서 골라 본다. */
 abstract class DecodedTab implements ExtensionProvidedEditor {
+    /** 화면이 멈춘 것으로 느끼지 않을 만큼만 기다린다. 대부분의 메시지는 이 안에 끝난다. */
+    private static final int WAIT_MILLIS = 150;
+
     private final MontoyaApi api;
     private final Engine engine;
+    private final ExecutorService pool;
     private final boolean editable;
     private final RawEditor text;
     private final JPanel panel = new JPanel(new BorderLayout());
     private final JLabel banner = new JLabel("");
     private final JComboBox<String> chooser = new JComboBox<>();
 
-    private byte[] body = new byte[0];
-    private String encoding;
-    private String contentType;
+    private Search source;      // 화면에 보이는 메시지. 압축 데이터가 없거나 아직 찾는 중이면 null
     private String endpoint;
     private List<Segment> found = List.of();
     private int shown = -1;
     private boolean loading;
     private final TreeMap<Integer, byte[]> edits = new TreeMap<>();
 
-    // isEnabledFor 와 setRequestResponse 가 같은 메시지로 이어서 불리므로 마지막 결과를 기억한다
-    private byte[] lastBody;
-    private String lastHeaders;
-    private Config lastConfig;
-    private List<Segment> lastFound;
+    // isEnabledFor 와 setRequestResponse 가 같은 메시지로 이어서 불리므로 마지막 작업을 기억한다
+    private Search last;
+    private volatile Search waiting;     // 끝나면 화면에 채울 작업
 
-    private DecodedTab(MontoyaApi api, Engine engine, EditorCreationContext context) {
+    private DecodedTab(MontoyaApi api, Engine engine, ExecutorService pool, EditorCreationContext context) {
         this.api = api;
         this.engine = engine;
+        this.pool = pool;
         editable = context.editorMode() != EditorMode.READ_ONLY;
         text = api.userInterface().createRawEditor();
         text.setEditable(editable);
@@ -79,41 +81,81 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
     }
 
     // ---------- 메시지 ----------
-    private List<Segment> find(HttpMessage m) {
-        if (Http.isEmpty(m) || Http.header(m, Engine.MARKER) != null) {   // 이미 평문으로 바꾼 메시지는 제외
-            return List.of();
-        }
-        byte[] b = m.body().getBytes();
-        String enc = Http.header(m, Http.ENCODING);
-        String type = Http.header(m, Http.TYPE);
-        String headers = enc + "\n" + type;
-        Config cfg = engine.config();
-        if (lastFound == null || !cfg.equals(lastConfig) || !headers.equals(lastHeaders) || !Arrays.equals(b, lastBody)) {
-            lastFound = engine.find(b, enc, type);
-            lastBody = b;
-            lastHeaders = headers;
-            lastConfig = cfg;
-        }
-        return lastFound;
-    }
-
-    boolean enabledFor(HttpMessage m) {
+    /** 메시지에서 압축 데이터를 찾기 시작한다. 찾을 필요가 없는 메시지면 null */
+    private synchronized Search search(HttpMessage m) {
         try {
-            return !find(m).isEmpty();
+            if (Http.isEmpty(m) || Http.header(m, Engine.MARKER) != null) {   // 이미 평문으로 바꾼 메시지는 제외
+                return null;
+            }
+            byte[] b = m.body().getBytes();
+            String enc = Http.header(m, Http.ENCODING);
+            String type = Http.header(m, Http.TYPE);
+            if (last == null || !last.matches(engine, b, enc, type)) {
+                if (last != null && last != waiting) {
+                    last.cancel();
+                }
+                last = new Search(engine, pool, b, enc, type);
+            }
+            return last;
         } catch (RuntimeException e) {
             api.logging().logToError("[" + Extension.NAME + "] 탭 디코딩 실패", e);
-            return false;
+            return null;
         }
+    }
+
+    /** 시간 안에 끝난 결과. 아직 찾는 중이면 null */
+    private List<Segment> result(Search s, long millis) {
+        try {
+            return s == null ? List.of() : s.await(millis);
+        } catch (RuntimeException e) {
+            api.logging().logToError("[" + Extension.NAME + "] 탭 디코딩 실패", e);
+            return List.of();
+        }
+    }
+
+    /** 오래 걸리면 일단 탭을 보이고, 결과는 다 찾은 뒤 탭 안에 표시한다. */
+    boolean enabledFor(HttpMessage m) {
+        List<Segment> r = result(search(m), WAIT_MILLIS);
+        return r == null || !r.isEmpty();
     }
 
     void load(HttpMessage m, String endpointKey) {
         int keep = Math.max(shown, 0);
-        edits.clear();
-        found = enabledFor(m) ? lastFound : List.of();
-        body = found.isEmpty() ? new byte[0] : lastBody;
-        encoding = m == null ? null : Http.header(m, Http.ENCODING);
-        contentType = m == null ? null : Http.header(m, Http.TYPE);
         endpoint = endpointKey;
+        Search s = search(m);
+        List<Segment> r = result(s, WAIT_MILLIS);
+        if (waiting != null && waiting != s) {
+            waiting.cancel();
+        }
+        waiting = r == null ? s : null;
+        if (r != null) {
+            fill(s, r, keep);
+            return;
+        }
+        fill(null, List.of(), 0);
+        note("본문이 커서 압축 데이터를 찾는 중입니다.");
+        s.whenDone(() -> SwingUtilities.invokeLater(() -> {
+            if (waiting != s) {
+                return;         // 그사이 다른 메시지를 열었다
+            }
+            waiting = null;
+            List<Segment> done = result(s, 0);
+            fill(s, done, keep);
+            if (done.isEmpty()) {
+                note("압축 데이터가 없습니다.");
+            }
+        }));
+    }
+
+    private void note(String s) {
+        banner.setText(s);
+        banner.setVisible(true);
+    }
+
+    private void fill(Search from, List<Segment> segments, int keep) {
+        edits.clear();
+        found = segments;
+        source = found.isEmpty() ? null : from;
         loading = true;
         chooser.removeAllItems();
         for (Segment s : found) {
@@ -165,7 +207,7 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
             return null;
         }
         try {
-            return engine.applyEdits(body, encoding, contentType, endpoint, edits);
+            return engine.applyEdits(source.body, source.encoding, source.contentType, endpoint, edits);
         } catch (RuntimeException e) {
             api.logging().logToError("[" + Extension.NAME + "] 탭에서 고친 내용을 반영하지 못함 (원본 유지)", e);
             return null;
@@ -196,8 +238,8 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
     static final class Request extends DecodedTab implements ExtensionProvidedHttpRequestEditor {
         private HttpRequest message;
 
-        Request(MontoyaApi api, Engine engine, EditorCreationContext context) {
-            super(api, engine, context);
+        Request(MontoyaApi api, Engine engine, ExecutorService pool, EditorCreationContext context) {
+            super(api, engine, pool, context);
         }
 
         @Override
@@ -222,8 +264,8 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
     static final class Response extends DecodedTab implements ExtensionProvidedHttpResponseEditor {
         private HttpResponse message;
 
-        Response(MontoyaApi api, Engine engine, EditorCreationContext context) {
-            super(api, engine, context);
+        Response(MontoyaApi api, Engine engine, ExecutorService pool, EditorCreationContext context) {
+            super(api, engine, pool, context);
         }
 
         @Override
