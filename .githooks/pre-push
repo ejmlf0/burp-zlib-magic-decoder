@@ -1,0 +1,11 @@
+#!/bin/sh
+# push 전에 라이선스, 서드파티 고지, 공개하면 안 되는 자료를 점검하고 문제가 있으면 막는다.
+# 저장소를 받은 뒤 한 번: git config core.hooksPath .githooks
+while read -r _ sha _ _; do
+  case "$sha" in
+    *[!0]*) python3 tools/license_check.py --rev "$sha" --url "$2" >&2 </dev/null || {
+      echo "[pre-push] 라이선스 점검에 걸려 push 를 중단합니다." >&2
+      exit 1
+    } ;;
+  esac
+done

@@ -1,0 +1,23 @@
+{
+  "exceptions": {
+    "maven:net.portswigger.burp.extensions:montoya-api": "Burp 확장 API 계약. 컴파일에만 쓰고 JAR 에 넣지 않음. 새 버전 공개 때 PortSwigger 통지 조항 확인",
+    "maven:org.junit:junit-bom": "EPL-2.0. 테스트에만 쓰고 JAR 에 넣지 않음",
+    "maven:org.junit.jupiter:junit-jupiter": "EPL-2.0. 테스트에만 쓰고 JAR 에 넣지 않음",
+    "maven:org.junit.platform:junit-platform-launcher": "EPL-2.0. 테스트에만 쓰고 JAR 에 넣지 않음"
+  },
+  "third_party_files": {
+    "gradle/wrapper/gradle-wrapper.jar": {
+      "license": "Apache-2.0",
+      "name": "Gradle Wrapper"
+    },
+    "gradlew": {
+      "license": "Apache-2.0",
+      "name": "Gradle Wrapper"
+    },
+    "gradlew.bat": {
+      "license": "Apache-2.0",
+      "name": "Gradle Wrapper"
+    }
+  },
+  "packages": {}
+}

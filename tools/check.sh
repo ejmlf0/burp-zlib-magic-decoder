@@ -28,6 +28,7 @@ secrets() {
     gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .
 }
 private_words() { python3 tools/private_words.py scan; }
+licenses() { python3 tools/license_check.py; }
 docs() {
     python3 - <<'PY'
 import os, re, subprocess, sys
@@ -94,6 +95,7 @@ step "문서 링크와 제목" docs
 step "커밋 작성자 이메일" authors
 step "비밀값(gitleaks)" secrets
 step "공개 금지어" private_words
+step "라이선스와 고지" licenses
 
 wait
 # 다른 단계의 출력에도 금지어가 섞일 수 있어 전체를 가려서 내보낸다.
