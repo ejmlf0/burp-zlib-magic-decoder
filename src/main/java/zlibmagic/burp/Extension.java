@@ -41,6 +41,6 @@ public final class Extension implements BurpExtension {
         });
         String version = Extension.class.getPackage().getImplementationVersion();
         out.logToOutput("[" + NAME + "] " + (version == null ? "" : version + " ")
-                + t("loaded. Settings: ", "로드됨. 설정: ") + "Settings > Extensions > " + NAME);
+                + t("loaded. Configure it in ", "로드됨. 설정: ") + "Settings > Extensions > " + NAME);
     }
 }

@@ -12,7 +12,7 @@ Some applications compress their own payloads instead of using `Content-Encoding
 
 Nothing is hardcoded for a specific product. Candidates are found by signature and accepted only if they actually decompress.
 
-![Compressed request and response shown as plaintext in the Zlib Decoded tab](docs/images/02_zlib_decoded_tab.png)
+![Compressed request and response shown as plaintext in the Zlib Decoded tab](docs/images/en_decoded_tab.png)
 
 [Install](#install) · [Usage](#usage) · [Try it](#try-it) · [Settings](#settings) · [Troubleshooting](#troubleshooting)
 
@@ -44,6 +44,8 @@ Nothing is hardcoded for a specific product. Candidates are found by signature a
 | Raw deflate | No | Yes, where it can be identified (see [Limitations](#limitations)) |
 | PKZIP | Yes | No |
 
+Burp's built-in [Decoder](https://portswigger.net/burp/documentation/desktop/tools/decoder) can also decompress a selected value with a recipe. That is a manual step for each message: you decode, edit, reverse the recipe and send the result on. This extension does it in place for every message.
+
 ## Install
 
 No Jython or other dependencies are needed. Works in Burp Suite Community and Professional versions that support the Montoya API. Tested with Community 2026.12.4.
@@ -69,6 +71,9 @@ The tab appears in request and response editors when the body contains compresse
 - The bar at the top shows the format, position and sizes. If there are several compressed items, pick one from the list. You can edit several of them before sending.
 - In Repeater or Intercept, edit the plaintext in the tab. When you switch tabs or send, the data is recompressed and put back in place.
 - Binary content and truncated streams are shown read-only, because editing them as text would corrupt bytes.
+
+![Two Base64-wrapped items in one JSON body, selectable from a list](docs/images/en_wrapped_items.png)
+
 - Very large bodies are searched in the background, so Burp stays responsive.
 
 ### Automatic decoding of Proxy requests
@@ -82,6 +87,8 @@ server ◀─(recompressed)─ [HTTP handler: read marker, recompress, remove ma
 - Used only when one compressed item accounts for the whole body, with or without a prefix and suffix. Other bodies, such as JSON with one compressed field, stay as they are and can be edited in the tab.
 - The plaintext request carries an `X-Zlib-Decoder` header holding what is needed to rebuild the body. **Keep this header** when you use the request in Repeater or Intruder. It is never sent to the server.
 - If the marker is damaged or its cached data is gone, the request is sent as plaintext and a warning is logged. Large prefixes and suffixes are cached in memory, so after restarting Burp, capture such requests again.
+
+![Plaintext edited in Repeater. The server received the new amount](docs/images/en_repeater.png)
 
 ### Tool responses
 
@@ -111,6 +118,8 @@ If a wrong field is changed, turn off `Update length fields`. For checksums or o
 ## Settings
 
 **Settings → Extensions → Zlib Magic Decoder**. Changes apply immediately and are kept after a restart.
+
+![Settings panel](docs/images/en_settings.png)
 
 | Setting | Default | Description |
 |---|---|---|
