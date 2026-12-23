@@ -15,10 +15,11 @@ step() {
 }
 skip() { echo "$1"; exit 77; }
 
+# 이미 공개된 다른 브랜치는 고칠 수 없으므로 지금 브랜치의 이력만 본다.
 authors() {
     [ "$(git rev-parse --is-shallow-repository)" = false ] || skip "얕은 클론이라 전체 이력을 볼 수 없음 (git fetch --unshallow)"
     local bad
-    bad=$(git log --all --format='%h %an <%ae> / %cn <%ce>' |
+    bad=$(git log --format='%h %an <%ae> / %cn <%ce>' |
         grep -vE '<[^>]*@users\.noreply\.github\.com> / .* <([^>]*@users\.noreply\.github\.com|noreply@github\.com)>$')
     [ -z "$bad" ] || { echo "noreply 가 아닌 이메일로 된 커밋:"; echo "$bad"; return 1; }
 }
@@ -26,15 +27,7 @@ secrets() {
     command -v gitleaks >/dev/null || skip "gitleaks 없음 (맥: brew install gitleaks)"
     gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .
 }
-# 고객사명처럼 공개하면 안 되는 말. 목록 자체가 비밀이므로 저장소 밖에 한 줄에 하나씩 적는다.
-private_words() {
-    local list=${CHECK_DENYLIST:-$HOME/.config/tool-check/denylist.txt} hit=0
-    [ -f "$list" ] || skip "금지어 목록 없음 ($list)"
-    grep -v '^[[:space:]]*$' "$list" > "$LOGS/words" || skip "금지어 목록이 비어 있음 ($list)"
-    git ls-files -z --cached --others --exclude-standard | xargs -0 grep -IinF -f "$LOGS/words" -- && hit=1
-    git log --all --format='%h %s %b' | grep -inF -f "$LOGS/words" && hit=1
-    [ $hit = 0 ]
-}
+private_words() { python3 tools/private_words.py scan; }
 docs() {
     python3 - <<'PY'
 import os, re, subprocess, sys
@@ -56,7 +49,6 @@ sys.exit(bool(bad))
 PY
 }
 report() {
-    wait
     local i rc fail=0 skipped=0
     for i in "${!NAMES[@]}"; do
         rc=$(cat "$LOGS/$i.rc" 2>/dev/null || echo 1)
@@ -102,4 +94,8 @@ step "문서 링크와 제목" docs
 step "커밋 작성자 이메일" authors
 step "비밀값(gitleaks)" secrets
 step "공개 금지어" private_words
-report
+
+wait
+# 다른 단계의 출력에도 금지어가 섞일 수 있어 전체를 가려서 내보낸다.
+set -o pipefail
+report | python3 tools/private_words.py mask
