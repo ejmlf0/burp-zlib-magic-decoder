@@ -160,6 +160,10 @@ X-Zlib-Decoder: v=3; fmt=zlib; lvl=6; orig=<id>; id=9f0c2e7d4b1a6c83; crc=5e6f7a
 
 ## 직접 해보기
 
+**처음 쓴다면** [따라 하기](docs/WALKTHROUGH.ko.md)를 보세요. 설치부터 연습 서버에서 취약점 3개를 찾아 증명하고 조치를 확인하는 과정까지 담았습니다.
+
+동작만 빨리 확인하려면 아래 테스트 서버를 쓰면 됩니다.
+
 테스트할 대상이 없어도 [`examples/zlib_test_server.py`](examples/zlib_test_server.py)로 동작을 확인할 수 있습니다. Python 3만 있으면 되고, 서버는 `127.0.0.1`에만 열립니다.
 
 1. 익스텐션을 로드하고 **Target → Scope**에 `http://127.0.0.1:9000`을 추가합니다. Proxy의 Intercept는 끕니다.
