@@ -18,8 +18,8 @@ You need Burp Suite and Python 3. The screens below are from Burp Suite Communit
 
 ## 1. Set up
 
-1. Download `burp-zlib-magic-decoder-2.1.1.jar` from [Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases).
-2. In Burp, open **Extensions → Installed → Add**, choose extension type `Java` and select the JAR. The **Output** tab shows `2.1.1 loaded`.
+1. Download `burp-zlib-magic-decoder-2.1.2.jar` from [Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases).
+2. In Burp, open **Extensions → Installed → Add**, choose extension type `Java` and select the JAR. The **Output** tab shows `2.1.2 loaded`.
 3. Open **Target → Scope** (or **Settings → Project → Scope**) and add `http://127.0.0.1:9100`. Automatic decoding only handles in-scope requests by default.
 4. Turn **Proxy → Intercept** off.
 5. Get this repository and start the shop:
@@ -140,7 +140,7 @@ In the report, state that compression is not a protection. It made the traffic h
 ## On a real target
 
 - **No `Zlib Decoded` tab:** the compressed data may start later than the search range, or use a format that is not supported, such as Brotli. The data may also be encrypted, which this extension cannot help with.
-- **The server rejects edited requests:** look for `Length field updated` in the Output tab. If the header also has a checksum, see [Length fields](../README.md#length-fields).
+- **The server rejects edited requests:** look for `Length field updated` in the Output tab. If the header also has a checksum, look for `Checksum updated` too, and see [Length fields](../README.md#length-fields).
 - **A request was sent as plaintext:** the `X-Zlib-Decoder` header was probably removed or changed. Send the request from the Proxy history again.
 
 See [Troubleshooting](../README.md#troubleshooting) and [Limitations](../README.md#limitations) for more.

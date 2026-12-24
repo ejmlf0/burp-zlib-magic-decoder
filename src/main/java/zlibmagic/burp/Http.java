@@ -5,6 +5,8 @@ import burp.api.montoya.http.message.HttpHeader;
 import burp.api.montoya.http.message.HttpMessage;
 import burp.api.montoya.http.message.requests.HttpRequest;
 
+import java.util.Locale;
+
 /** Burp 메시지에서 값을 꺼내는 도우미 */
 final class Http {
     static final String ENCODING = "Content-Encoding";
@@ -26,6 +28,20 @@ final class Http {
             }
         }
         return null;
+    }
+
+    /**
+     * 자동으로 디코딩할 필요가 없는 메시지인지. 바디를 읽기 전에 헤더만 보고 거른다.
+     * 이미지, 음성, 영상, 글꼴은 파일 안에 압축이 있어도 바꾸면 안 되므로 뺀다. 탭에서는 그대로 볼 수 있다.
+     */
+    static boolean isMedia(HttpMessage m) {
+        String type = header(m, TYPE);
+        if (type == null || header(m, ENCODING) != null) {
+            return false;
+        }
+        type = type.trim().toLowerCase(Locale.ROOT);
+        return (type.startsWith("image/") && !type.startsWith("image/svg")) || type.startsWith("audio/")
+                || type.startsWith("video/") || type.startsWith("font/");
     }
 
     /** 같은 기능의 요청을 묶는 키 */

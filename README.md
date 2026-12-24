@@ -41,7 +41,7 @@ Nothing is hardcoded for a specific product. Candidates are found by signature a
 | Where the stream may be | Start of the body | Anywhere, including behind a binary header |
 | Base64, hex, percent-encoded or byte-array data in JSON, XML and forms | No | Yes |
 | Several compressed items in one body | No | Yes |
-| Updates length fields | No | Yes |
+| Updates length and checksum fields | No | Yes |
 | Plaintext in Proxy history, Intercept, Repeater and Intruder without using a tab | No | Yes |
 | Raw deflate | No | Yes, where it can be identified (see [Limitations](#limitations)) |
 | PKZIP | Yes | No |
@@ -52,13 +52,13 @@ Burp's built-in [Decoder](https://portswigger.net/burp/documentation/desktop/too
 
 No Jython or other dependencies are needed. Works in Burp Suite Community and Professional versions that support the Montoya API. Tested with Community 2026.12.4.
 
-1. Download `burp-zlib-magic-decoder-2.1.1.jar` from [Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases), or build it with JDK 17 or later:
+1. Download `burp-zlib-magic-decoder-2.1.2.jar` from [Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases), or build it with JDK 17 or later:
 
    ```
    ./gradlew jar          # Windows: gradlew.bat jar
    ```
 
-   The result is `build/libs/burp-zlib-magic-decoder-2.1.1.jar`.
+   The result is `build/libs/burp-zlib-magic-decoder-2.1.2.jar`.
 2. In Burp, go to **Extensions → Installed → Add**, choose extension type `Java` and select the JAR.
 3. Add your target to **Target → Scope**. Automatic decoding only handles in-scope requests by default. The `Zlib Decoded` tab works regardless of scope.
 
@@ -86,6 +86,7 @@ client ──(compressed)──▶ [Proxy handler: plaintext + marker header] �
 server ◀─(recompressed)─ [HTTP handler: read marker, recompress, remove marker] ◀┘
 ```
 
+- Images, audio, video and fonts are skipped by `Content-Type` unless they have a `Content-Encoding` header.
 - Used only when one compressed item accounts for the whole body, with or without a prefix and suffix. Other bodies, such as JSON with one compressed field, stay as they are and can be edited in the tab.
 - The plaintext request carries an `X-Zlib-Decoder` header holding what is needed to rebuild the body. **Keep this header** when you use the request in Repeater or Intruder. It is never sent to the server.
 - If the marker is damaged or its cached data is gone, the request is sent as plaintext and a warning is logged. Large prefixes and suffixes are cached in memory, so after restarting Burp, capture such requests again.
@@ -106,7 +107,9 @@ Up to 8 recent requests per endpoint are compared to rule out values that match 
 [Zlib Magic Decoder] Length field updated: 301 -> 56 (offset 2, 4-byte big-endian, compressed length)
 ```
 
-If a wrong field is changed, turn off `Update length fields`. For checksums or other custom fields, edit [`PrefixAdjuster.adjust()`](src/main/java/zlibmagic/core/PrefixAdjuster.java) and rebuild.
+CRC-32 and Adler-32 values in front of the stream are updated too. A 4-byte value (big or little endian) counts as a checksum if it equals that of the original compressed data or of the original plaintext. Checksums that also cover other header fields, and other algorithms, are not detected.
+
+If a wrong field is changed, turn off `Update length fields`. It controls both length and checksum updates.
 
 ## Try it
 
@@ -137,7 +140,7 @@ For a quick check that the extension works, use the test server below.
 | Find text-wrapped data | On | Base64, hex, percent-encoding and byte arrays |
 | Find raw deflate | On | Deflate without a zlib or gzip header |
 | Find gzip | On | gzip streams |
-| Update length fields | On | Update length values in front of the stream after an edit |
+| Update length fields | On | Update length and checksum values in front of the stream after an edit |
 | Warn on missing marker | On | Warn when plaintext is sent without the marker header |
 | Verbose logging | Off | Log every decode and recompression to the Output tab |
 | Search range (bytes) | 2048 | How far to look for the start of a stream. Raise it for longer prefixes |
