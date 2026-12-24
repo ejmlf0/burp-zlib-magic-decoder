@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Timeout;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -136,7 +137,7 @@ class EngineTest {
     byte[] tab(byte[] body, String type, int index, String plain) {
         TreeMap<Integer, byte[]> edits = new TreeMap<>();
         edits.put(index, b(plain));
-        return engine.applyEdits(body, null, type, KEY, edits);
+        return engine.applyEdits(body, engine.find(body, null, type), KEY, edits);
     }
 
     List<String> plains(byte[] body, String type) {
@@ -348,7 +349,7 @@ class EngineTest {
             all.put(i, b("new" + i + EDIT));
         }
         assertEquals(List.of("new0" + EDIT, "new1" + EDIT, "new2" + EDIT),
-                plains(engine.applyEdits(body, null, null, KEY, all), null));
+                plains(engine.applyEdits(body, engine.find(body, null, null), KEY, all), null));
     }
 
     @Test
@@ -638,6 +639,26 @@ class EngineTest {
         }
     }
 
+    /** 한 번에 고친 결과는 뒤에서부터 하나씩 고치며 매번 다시 찾은 결과와 같아야 한다. */
+    @Test
+    void editingAllAtOnceEqualsEditingOneByOne() {
+        byte[] streams = Bytes.concat(zlib("first " + TEXT), gzip("second " + TEXT), zlib("third " + TEXT));
+        byte[] framed = Bytes.concat(ByteBuffer.allocate(4).putInt(streams.length).array(), streams);
+        for (byte[] body : List.of(framed, Bytes.concat(b("A"), streams, b("-end")),
+                b("{\"a\":\"" + b64(framed) + "\",\"b\":\"" + b64(zlib("last " + TEXT)) + "\",\"z\":1}"))) {
+            List<Segment> found = engine.find(body, null, null);
+            TreeMap<Integer, byte[]> all = new TreeMap<>();
+            byte[] want = body;
+            for (int i = found.size() - 1; i >= 0; i--) {
+                String edit = "new" + i + EDIT.repeat(i + 1);
+                all.put(i, b(edit));
+                want = tab(want, null, i, edit);
+            }
+            assertTrue(found.size() >= 3);
+            assertArrayEquals(want, engine.applyEdits(body, found, KEY, all));
+        }
+    }
+
     @Test
     void severalWrappedValues() {
         String body = "{\"a\":\"" + b64(zlib(TEXT)) + "\",\"token\":\"QWxhZGRpbjpvcGVuIHNlc2FtZQ==\",\"b\":\""
@@ -646,7 +667,7 @@ class EngineTest {
         TreeMap<Integer, byte[]> edits = new TreeMap<>();
         edits.put(0, b(EDIT));
         edits.put(2, b("x" + EDIT));
-        byte[] out = engine.applyEdits(b(body), null, null, KEY, edits);
+        byte[] out = engine.applyEdits(b(body), engine.find(b(body), null, null), KEY, edits);
         assertEquals(List.of(EDIT, "second " + TEXT, "x" + EDIT), plains(out, null));
         assertTrue(new String(out, StandardCharsets.UTF_8).contains("\"token\":\"QWxhZGRpbjpvcGVuIHNlc2FtZQ==\""));
     }

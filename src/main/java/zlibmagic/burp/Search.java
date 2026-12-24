@@ -23,6 +23,7 @@ final class Search {
     private final Config config;
     private final CompletableFuture<List<Segment>> result = new CompletableFuture<>();
     private final Future<?> task;
+    private final long started = System.nanoTime();
 
     Search(Engine engine, ExecutorService pool, byte[] body, String encoding, String contentType) {
         this.body = body;
@@ -42,6 +43,11 @@ final class Search {
     boolean matches(Engine engine, byte[] body, String encoding, String contentType) {
         return config.equals(engine.config()) && Objects.equals(encoding, this.encoding)
                 && Objects.equals(contentType, this.contentType) && Arrays.equals(body, this.body);
+    }
+
+    /** 찾은 결과. 작업을 시작한 뒤 millis 가 지나도록 끝나지 않으면 null. 여러 번 불러도 합쳐서 millis 까지만 기다린다. */
+    List<Segment> awaitSinceStart(long millis) {
+        return await(Math.max(0, millis - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
     }
 
     /** 찾은 결과. 시간 안에 끝나지 않으면 null */

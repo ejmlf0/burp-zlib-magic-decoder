@@ -217,4 +217,19 @@ class DecodedTabTest {
         finishSearch();
         assertEquals("current message", new String(shown, StandardCharsets.UTF_8));
     }
+
+    /** 다시 압축하는 동안 화면이 멈출 만큼 큰 평문은 보여 주기만 한다. */
+    @Test
+    void largeContentIsReadOnly() throws Exception {
+        HttpRequest r = request(zlib("a".repeat(DecodedTab.EDIT_MAX + 1)));
+        tab.setRequestResponse(message(r));
+        finishSearch();
+        assertEquals(DecodedTab.EDIT_MAX + 1, shown.length);
+        assertFalse(editable);
+        assertTrue(banner().startsWith("Large content"), banner());
+
+        tab.setRequestResponse(message(request(zlib("a".repeat(DecodedTab.EDIT_MAX)))));
+        finishSearch();
+        assertTrue(editable);
+    }
 }

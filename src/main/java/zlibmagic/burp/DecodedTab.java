@@ -33,8 +33,13 @@ import static zlibmagic.core.Text.t;
 
 /** "Zlib Decoded" 탭. 압축 데이터가 여러 개면 위쪽 목록에서 골라 본다. */
 abstract class DecodedTab implements ExtensionProvidedEditor {
-    /** 화면이 멈춘 것으로 느끼지 않을 만큼만 기다린다. 대부분의 메시지는 이 안에 끝난다. */
-    private static final int WAIT_MILLIS = 150;
+    /**
+     * 메시지 하나에 화면 스레드가 기다리는 시간의 합. 화면이 멈춘 것으로 느끼지 않을 만큼만 기다린다.
+     * 대부분의 메시지는 이 안에 끝나고, 넘으면 백그라운드에서 마저 찾아 나중에 채운다.
+     */
+    private static final int WAIT_MILLIS = 100;
+    /** 고친 내용은 Burp 가 화면 스레드에서 바로 받아 가므로, 다시 압축해도 화면이 멈추지 않을 크기까지만 고칠 수 있다. */
+    static final int EDIT_MAX = 4 << 20;
 
     private final MontoyaApi api;
     private final Engine engine;
@@ -107,9 +112,9 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
     }
 
     /** 시간 안에 끝난 결과. 아직 찾는 중이면 null */
-    private List<Segment> result(Search s, long millis) {
+    private List<Segment> result(Search s) {
         try {
-            return s == null ? List.of() : s.await(millis);
+            return s == null ? List.of() : s.awaitSinceStart(WAIT_MILLIS);
         } catch (RuntimeException e) {
             api.logging().logToError("[" + Extension.NAME + "] "
                     + t("Could not decode the message for the tab", "탭 디코딩 실패"), e);
@@ -119,7 +124,7 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
 
     /** 오래 걸리면 일단 탭을 보이고, 결과는 다 찾은 뒤 탭 안에 표시한다. */
     boolean enabledFor(HttpMessage m) {
-        List<Segment> r = result(search(m), WAIT_MILLIS);
+        List<Segment> r = result(search(m));
         return r == null || !r.isEmpty();
     }
 
@@ -127,7 +132,7 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
         int keep = Math.max(shown, 0);
         endpoint = endpointKey;
         Search s = search(m);
-        List<Segment> r = result(s, WAIT_MILLIS);
+        List<Segment> r = result(s);
         if (waiting != null && waiting != s) {
             waiting.cancel();
         }
@@ -143,7 +148,7 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
                 return;         // 그사이 다른 메시지를 열었다
             }
             waiting = null;
-            List<Segment> done = result(s, 0);
+            List<Segment> done = result(s);
             fill(s, done, keep);
             if (done.isEmpty()) {
                 note(t("No compressed data found.", "압축 데이터가 없습니다."));
@@ -184,15 +189,19 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
         loading = false;
         Segment s = found.get(index);
         text.setContents(ByteArray.byteArray(edits.getOrDefault(index, s.plain())));
-        text.setEditable(editable && !s.binary() && !s.cut());
+        boolean large = s.plain().length > EDIT_MAX;
+        text.setEditable(editable && !s.binary() && !s.cut() && !large);
         String d = s.describe();
         banner.setText(s.cut() ? t("Truncated compressed data (" + d
                         + "). Showing the part that could be decompressed, read-only.",
                         "끝이 잘린 압축 데이터 (" + d + "). 풀린 앞부분만 보여 주며 읽기 전용입니다.")
                 : s.binary() ? t("Binary content (" + d
                         + "). Read-only, because editing it as text could corrupt bytes.",
-                        "바이너리 평문 감지 (" + d + "). 텍스트로 고치면 바이트가 깨질 수 있어 읽기 전용입니다.") : d);
-        banner.setVisible(s.binary() || s.count() == 1);    // 여러 개면 목록에 같은 내용이 보인다
+                        "바이너리 평문 감지 (" + d + "). 텍스트로 고치면 바이트가 깨질 수 있어 읽기 전용입니다.")
+                : large ? t("Large content (" + d
+                        + "). Read-only in this tab, because recompressing it would freeze the Burp window.",
+                        "큰 평문 (" + d + "). 다시 압축하는 동안 Burp 화면이 멈출 수 있어 이 탭에서는 읽기 전용입니다.") : d);
+        banner.setVisible(s.binary() || large || s.count() == 1);    // 여러 개면 목록에 같은 내용이 보인다
     }
 
     /** 화면의 내용을 edits 에 옮긴다. 원래 평문과 같으면 고치지 않은 것으로 본다. */
@@ -215,7 +224,7 @@ abstract class DecodedTab implements ExtensionProvidedEditor {
             return null;
         }
         try {
-            return engine.applyEdits(source.body, source.encoding, source.contentType, endpoint, edits);
+            return engine.applyEdits(source.body, found, endpoint, edits);
         } catch (RuntimeException e) {
             api.logging().logToError("[" + Extension.NAME + "] "
                     + t("Could not apply the edit made in the tab (original kept)", "탭에서 고친 내용을 반영하지 못함 (원본 유지)"), e);

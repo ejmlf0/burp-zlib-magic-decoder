@@ -228,30 +228,37 @@ public final class Engine {
     }
 
     /**
-     * 탭에서 고친 평문들을 바디에 반영한다. 뒤쪽부터 고쳐서 앞쪽 데이터의 순서가 바뀌지 않게 한다.
+     * 탭에서 고친 평문들을 바디에 반영한다. 뒤쪽부터 고쳐서 앞쪽 데이터의 위치가 바뀌지 않게 한다.
+     * 바디를 다시 탐색하지 않으므로, 고친 데이터를 압축하는 시간만 걸린다.
      *
+     * @param found    같은 바디에서 이미 찾은 압축 데이터
      * @param edits    압축 데이터 순서 -> 새 평문
      * @param endpoint 길이 필드를 대조할 키. 응답이면 null
      */
-    public byte[] applyEdits(byte[] body, String encoding, String contentType, String endpoint,
-                             NavigableMap<Integer, byte[]> edits) {
+    public byte[] applyEdits(byte[] body, List<Segment> found, String endpoint, NavigableMap<Integer, byte[]> edits) {
         byte[] out = body;
+        Segment last = null;        // 바로 앞에서 고친 데이터
+        byte[] inner = null;        // last 를 고친 뒤의 inner
+        int tail = 0;               // 바디에서 last 뒤에 남는 길이
         for (Map.Entry<Integer, byte[]> e : edits.descendingMap().entrySet()) {
             int index = e.getKey();
-            List<Segment> found = find(out, encoding, contentType);
-            if (index >= found.size()) {
-                throw new IllegalStateException(t("compressed item " + (index + 1) + " can no longer be found",
-                        "압축 데이터 " + (index + 1) + "번을 다시 찾을 수 없음"));
-            }
             Segment s = found.get(index);
             if (s.cut()) {
                 throw new IllegalStateException(t("truncated compressed data cannot be edited",
                         "끝이 잘린 압축 데이터는 고칠 수 없음"));
             }
-            if (!Arrays.equals(s.plain(), e.getValue())) {
-                out = s.rebuild(out, e.getValue(), config.get(),
-                        endpoint == null ? List.of() : samplesFor(endpoint, index), log);
+            if (Arrays.equals(s.plain(), e.getValue())) {
+                continue;
             }
+            if (last != null && s.sameWrapper(last)) {
+                s = s.within(inner, out.length - tail);
+            } else {
+                last = s;
+                tail = out.length - s.end();
+            }
+            inner = s.rebuildInner(e.getValue(), config.get(),
+                    endpoint == null ? List.of() : samplesFor(endpoint, index), log);
+            out = s.wrap(out, inner);
         }
         return out;
     }

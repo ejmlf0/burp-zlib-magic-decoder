@@ -52,13 +52,13 @@ Burp's built-in [Decoder](https://portswigger.net/burp/documentation/desktop/too
 
 No Jython or other dependencies are needed. Works in Burp Suite Community and Professional versions that support the Montoya API. Tested with Community 2026.12.4.
 
-1. Download `burp-zlib-magic-decoder-2.1.0.jar` from [Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases), or build it with JDK 17 or later:
+1. Download `burp-zlib-magic-decoder-2.1.1.jar` from [Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases), or build it with JDK 17 or later:
 
    ```
    ./gradlew jar          # Windows: gradlew.bat jar
    ```
 
-   The result is `build/libs/burp-zlib-magic-decoder-2.1.0.jar`.
+   The result is `build/libs/burp-zlib-magic-decoder-2.1.1.jar`.
 2. In Burp, go to **Extensions → Installed → Add**, choose extension type `Java` and select the JAR.
 3. Add your target to **Target → Scope**. Automatic decoding only handles in-scope requests by default. The `Zlib Decoded` tab works regardless of scope.
 
@@ -72,7 +72,7 @@ The tab appears in request and response editors when the body contains compresse
 
 - The bar at the top shows the format, position and sizes. If there are several compressed items, pick one from the list. You can edit several of them before sending.
 - In Repeater or Intercept, edit the plaintext in the tab. When you switch tabs or send, the data is recompressed and put back in place.
-- Binary content and truncated streams are shown read-only, because editing them as text would corrupt bytes.
+- Binary content and truncated streams are shown read-only, because editing them as text would corrupt bytes. Content larger than 4 MB is also read-only in the tab, so that recompressing it does not freeze Burp.
 
 ![Two Base64-wrapped items in one JSON body, selectable from a list](docs/images/en_wrapped_items.png)
 

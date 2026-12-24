@@ -78,8 +78,29 @@ public record Segment(int index, int count, int start, int end, TextCodec codec,
                 stream.plain().length, inner.length - stream.end());
     }
 
+    /** 같은 데이터를 감싼 것인지. 한 묶음 안에 스트림이 여러 개일 때 참이다. */
+    boolean sameWrapper(Segment other) {
+        return start == other.start && end == other.end && codec == other.codec;
+    }
+
+    /** 뒤쪽 스트림을 고친 뒤의 데이터로 바꾼 것. 이 스트림의 위치는 그대로다. */
+    Segment within(byte[] newInner, int newEnd) {
+        return new Segment(index, count, start, newEnd, codec, newInner, before, head, stream);
+    }
+
     /** 평문을 바꿔 다시 압축한 바디 */
     byte[] rebuild(byte[] body, byte[] plain, Config cfg, List<LengthFields.Sample> samples, Consumer<String> log) {
+        return wrap(body, rebuildInner(plain, cfg, samples, log));
+    }
+
+    /** 바디에서 이 데이터가 있던 자리를 data 로 바꾼다. */
+    byte[] wrap(byte[] body, byte[] data) {
+        return Bytes.concat(Arrays.copyOf(body, start), codec == null ? data : codec.encode(data),
+                Arrays.copyOfRange(body, end, body.length));
+    }
+
+    /** 평문을 바꿔 다시 압축한 inner */
+    byte[] rebuildInner(byte[] plain, Config cfg, List<LengthFields.Sample> samples, Consumer<String> log) {
         byte[] comp = Codec.compress(plain, stream.params());
         byte[] pre = prefix();
         if (cfg.autoLengthFields()) {
@@ -94,8 +115,6 @@ public record Segment(int index, int count, int start, int end, TextCodec codec,
             System.arraycopy(near, 0, pre, before, near.length);
         }
         pre = PrefixAdjuster.adjust(pre, comp, plain);
-        byte[] data = Bytes.concat(pre, comp, suffix());
-        return Bytes.concat(Arrays.copyOf(body, start), codec == null ? data : codec.encode(data),
-                Arrays.copyOfRange(body, end, body.length));
+        return Bytes.concat(pre, comp, suffix());
     }
 }

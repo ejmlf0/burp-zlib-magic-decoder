@@ -76,13 +76,13 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 
 ### 1. JAR 준비
 
-[Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.1.0.jar`를 받거나 직접 빌드합니다. 빌드에는 JDK 17 이상이 필요합니다.
+[Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.1.1.jar`를 받거나 직접 빌드합니다. 빌드에는 JDK 17 이상이 필요합니다.
 
 ```
 ./gradlew jar          # Windows: gradlew.bat jar
 ```
 
-결과는 `build/libs/burp-zlib-magic-decoder-2.1.0.jar`입니다.
+결과는 `build/libs/burp-zlib-magic-decoder-2.1.1.jar`입니다.
 
 ### 2. 익스텐션 로드
 
@@ -91,7 +91,7 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 3. Output 탭에 아래 로그가 나오면 정상입니다.
 
 ```
-[Zlib Magic Decoder] 2.1.0 로드됨. 설정: Settings > Extensions > Zlib Magic Decoder
+[Zlib Magic Decoder] 2.1.1 로드됨. 설정: Settings > Extensions > Zlib Magic Decoder
 ```
 
 화면과 로그는 시스템 언어가 한국어면 한국어로, 그 밖에는 영어로 나옵니다.
@@ -112,6 +112,7 @@ Jython이나 별도 라이브러리는 필요 없습니다. Montoya API를 지�
 - 본문이 아주 크면 탭을 먼저 보이고 백그라운드에서 찾습니다. 다 찾으면 평문이 나오고, 없으면 `압축 데이터가 없습니다`로 바뀝니다.
 - 탭 위쪽에 포맷, 위치, 압축 전후 크기가 표시됩니다. 압축 데이터가 여러 개면 목록에서 고릅니다. 여러 개를 고친 뒤 한 번에 전송해도 됩니다.
 - 평문이 **바이너리**(NUL 포함 또는 제어문자 비율 5% 이상)로 판정되면 탭이 **읽기 전용**으로 바뀌고 경고 배너가 뜹니다. 텍스트 에디터로 저장하면서 바이트가 깨지는 것을 막기 위해서입니다.
+- 압축을 푼 내용이 **4MB**를 넘어도 탭이 읽기 전용으로 바뀝니다. 다시 압축하는 동안 Burp 화면이 멈추지 않게 하기 위해서입니다.
 - 텍스트를 건드렸더라도 바이트가 원본과 같으면(문자셋 왕복만 일어난 경우) 원본 요청을 그대로 둡니다.
 - Repeater / Intercept처럼 편집 가능한 곳에서 탭 내용을 수정하면, 원래 탭으로 돌아오거나 전송할 때 **자동으로 재압축 + prefix/suffix 복원**됩니다.
 
