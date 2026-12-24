@@ -78,7 +78,7 @@ Burp Suite와 Python 3이 필요합니다. 화면은 Burp Suite Community 2026.1
 
 앱은 로그인한 사용자 `minsu`의 영수증 `1002`를 요청했습니다. 번호가 순서대로 붙는 것 같으니 앞뒤 번호를 넣어 봅니다.
 
-1. **HTTP history**에서 `/api/receipt`를 골라 **Send to Intruder**를 누릅니다.
+1. **HTTP history**에서 `/api/receipt`를 고르고, **Edited request**로 바꾼 뒤 **Send to Intruder**를 누릅니다.
 2. 바디의 `1002`를 더블클릭하고 **Add §**를 누릅니다.
 3. **Payloads** 창에 `1001`, `1002`, `1003`, `1004`를 넣습니다.
 4. **Start attack**을 누릅니다. Community 버전은 속도가 제한된다는 안내가 나옵니다. **OK**를 누릅니다.

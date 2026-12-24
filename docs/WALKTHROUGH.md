@@ -78,7 +78,7 @@ Two things happened when you clicked **Send**. The JSON was compressed again, an
 
 The app asked for receipt `1002`, which belongs to `minsu`, the logged-in user. The numbers look sequential, so try the neighbours.
 
-1. In **HTTP history**, select `/api/receipt` and choose **Send to Intruder**.
+1. In **HTTP history**, select `/api/receipt`, switch to **Edited request** and choose **Send to Intruder**.
 2. Double-click `1002` in the body and click **Add §**.
 3. In the **Payloads** panel, add `1001`, `1002`, `1003` and `1004`.
 4. Click **Start attack**. The Community edition shows a notice about slower attacks. Click **OK**.

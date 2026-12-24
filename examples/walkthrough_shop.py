@@ -24,6 +24,7 @@ import json
 import struct
 import sys
 import threading
+import time
 import zlib
 
 MAGIC = b"SHOP\x00\x02"
@@ -175,7 +176,8 @@ def main():
             break
     print("--- Now use Repeater and Intruder. Stop with Ctrl+C ---", flush=True)
     try:
-        threading.Event().wait()
+        while True:             # an untimed Event().wait() ignores Ctrl+C on Windows before Python 3.14
+            time.sleep(1)
     except KeyboardInterrupt:
         srv.shutdown()
 
