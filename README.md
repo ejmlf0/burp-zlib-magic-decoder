@@ -110,6 +110,10 @@ If a wrong field is changed, turn off `Update length fields`. For checksums or o
 
 ## Try it
 
+**New to the extension?** The [walkthrough](docs/WALKTHROUGH.md) goes from installation to finding, proving and retesting three vulnerabilities on a practice server.
+
+For a quick check that the extension works, use the test server below.
+
 [`examples/zlib_test_server.py`](examples/zlib_test_server.py) needs only Python 3 and listens on `127.0.0.1`. Its messages are in Korean: `[통과]` means passed.
 
 1. Load the extension, add `http://127.0.0.1:9000` to the scope and turn Intercept off.
