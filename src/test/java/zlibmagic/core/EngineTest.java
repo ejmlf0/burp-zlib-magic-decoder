@@ -630,6 +630,36 @@ class EngineTest {
         assertArrayEquals(Bytes.concat(b("\"#"), u32(zlib(TEXT).length)), s.prefix());
     }
 
+    /** 값의 첫 바이트가 = (%3D) 여도, 키 뒤의 = 와 묶어 Base64 의 == 로 보지 않는다. */
+    @Test
+    void percentEncodedDataMayStartWithEquals() {
+        byte[] raw = {0};
+        String plain = null;
+        java.util.Random random = new java.util.Random(1);
+        for (int n = 0; raw[0] != '='; n++) {
+            assertTrue(n < 200, "= 로 시작하는 raw deflate 를 만들지 못함");
+            plain = random.ints(150, 0, 9).boxed().toList().toString().replace(" ", "");
+            raw = Codec.compress(b(plain), new Stream.Params(Format.DEFLATE, 6, 7, null));
+        }
+        byte[] prefixed = Bytes.concat(b("="), u32(zlib(TEXT).length), zlib(TEXT));
+        for (int depth = 1; depth <= 3; depth++) {
+            for (boolean lower : List.of(true, false)) {
+                TextCodec codec = new TextCodec(TextCodec.Kind.PERCENT, false, false, depth, lower, false, 0, 0, false);
+                for (int len = 1; len <= 16; len++) {
+                    String key = "a=1&" + "compressedDataValue".substring(0, len) + "=";
+                    byte[] body = Bytes.concat(b(key), codec.encode(raw), b("&z=2"));
+                    assertEquals(List.of(plain), plains(body, FORM), key);
+                    assertArrayEquals(body, tab(body, FORM, 0, plain), key);
+                    String out = new String(tab(body, FORM, 0, EDIT), StandardCharsets.UTF_8);
+                    assertTrue(out.startsWith(key) && out.endsWith("&z=2"), out);
+                    assertEquals(List.of(EDIT), plains(b(out), FORM), key);
+                    Segment s = engine.find(Bytes.concat(b(key), codec.encode(prefixed)), null, FORM).get(0);
+                    assertArrayEquals(sub(prefixed, 0, 5), s.prefix(), key);
+                }
+            }
+        }
+    }
+
     @Test
     void wholeBodyMayBeQuotedOrEndWithNewline() {
         for (String[] t : List.of(new String[]{"\"", "\""}, new String[]{"", "\r\n"})) {
