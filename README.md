@@ -6,6 +6,8 @@
 
 English | [한국어](README.ko.md)
 
+> **Authorized use only.** Use this extension only on systems you own or have explicit permission to test. Intercepting or modifying traffic without permission may be illegal, and you are responsible for how you use it.
+
 View, edit and automatically recompress **zlib, gzip and deflate data anywhere inside HTTP bodies**: behind a binary header, or stored as Base64, hex, percent-encoding or a byte array inside JSON, XML and form values.
 
 Some applications compress their own payloads instead of using `Content-Encoding`. Thick clients, mobile apps and enterprise UI frameworks often put a proprietary header with a length field in front of a zlib stream, or place compressed data in a JSON field. Burp shows such bodies as unreadable bytes, and any edit breaks the stream. This extension finds the compressed data, shows it as plaintext, and puts it back exactly the way it was found.
@@ -178,5 +180,3 @@ The approach of decoding early in the Proxy and encoding late before sending fol
 ## License
 
 MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-Use only for authorized security testing.
