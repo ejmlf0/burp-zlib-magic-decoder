@@ -18,8 +18,8 @@ Burp Suite와 Python 3이 필요합니다. 화면은 Burp Suite Community 2026.1
 
 ## 1. 준비
 
-1. [Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.1.1.jar`를 받습니다.
-2. Burp에서 **Extensions → Installed → Add**를 누르고, 종류를 `Java`로 두고 JAR을 고릅니다. **Output** 탭에 `2.1.1 로드됨`이 나옵니다.
+1. [Releases](https://github.com/ejmlf0/burp-zlib-magic-decoder/releases)에서 `burp-zlib-magic-decoder-2.1.2.jar`를 받습니다.
+2. Burp에서 **Extensions → Installed → Add**를 누르고, 종류를 `Java`로 두고 JAR을 고릅니다. **Output** 탭에 `2.1.2 로드됨`이 나옵니다.
 3. **Target → Scope**(또는 **Settings → Project → Scope**)에 `http://127.0.0.1:9100`을 추가합니다. 자동 디코딩은 기본적으로 Scope 안의 요청만 처리합니다.
 4. **Proxy → Intercept**를 끕니다.
 5. 저장소를 받아 서버를 실행합니다.
@@ -140,7 +140,7 @@ python examples/walkthrough_shop.py --fixed
 ## 실제 대상에서 막힐 때
 
 - **`Zlib Decoded` 탭이 없음:** 압축 데이터가 탐색 범위보다 뒤에서 시작하거나, Brotli처럼 지원하지 않는 형식일 수 있습니다. 암호화된 데이터라면 이 익스텐션으로는 볼 수 없습니다.
-- **고친 요청을 서버가 거부함:** Output 탭에 `길이 필드 갱신`이 있는지 보세요. 헤더에 체크섬도 있으면 [길이 필드 자동 갱신](../README.ko.md#길이-필드-자동-갱신)을 참고해 직접 추가해야 합니다.
+- **고친 요청을 서버가 거부함:** Output 탭에 `길이 필드 갱신`이 있는지 보세요. 헤더에 체크섬도 있으면 `체크섬 갱신`도 있어야 합니다. 찾지 못하는 체크섬은 [체크섬](../README.ko.md#체크섬)을 참고하세요.
 - **요청이 평문으로 전송됨:** `X-Zlib-Decoder` 헤더가 지워졌거나 바뀌었을 가능성이 큽니다. Proxy history에서 다시 보내세요.
 
 그 밖의 문제와 한계는 [README](../README.ko.md)에 있습니다.

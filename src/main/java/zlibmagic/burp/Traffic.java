@@ -52,8 +52,8 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
 
     private HttpRequest decode(InterceptedRequest r) {
         Config cfg = engine.config();
-        if (!cfg.autoDecodeRequests() || r.body().length() == 0 || Http.header(r, Engine.MARKER) != null
-                || (cfg.inScopeOnly() && !r.isInScope())) {
+        if (!cfg.autoDecodeRequests() || (cfg.inScopeOnly() && !r.isInScope()) || Http.isMedia(r)
+                || Http.header(r, Engine.MARKER) != null || r.body().length() == 0) {
             return null;
         }
         Engine.Decoded d = engine.decode(r.body().getBytes(), Http.header(r, Http.ENCODING),
@@ -66,6 +66,10 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
         return q.withBody(ByteArray.byteArray(d.plain())).withAddedHeader(Engine.MARKER, d.marker());
     }
 
+    /**
+     * 여기서는 할 일이 없다. ProxyRequestHandler 는 두 단계를 한 번에 등록하는 인터페이스라, 위의 수신 단계만 따로
+     * 등록할 수 없다. 재압축은 Repeater 와 Intruder 의 요청까지 거치는 handleHttpRequestToBeSent 에서 한다.
+     */
     @Override
     public ProxyRequestToBeSentAction handleRequestToBeSent(InterceptedRequest r) {
         return ProxyRequestToBeSentAction.continueWith(r);
@@ -77,7 +81,8 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
         String marker = Http.header(r, Engine.MARKER);
         if (marker == null) {
             try {
-                if (!r.toolSource().isFromTool(ToolType.PROXY)) {
+                // 평문으로 바꾼 적이 있는 곳으로 나갈 때만 바디를 읽는다
+                if (!r.toolSource().isFromTool(ToolType.PROXY) && engine.decodedBefore(Http.endpoint(r))) {
                     engine.checkMissingMarker(r.body().getBytes(), Http.header(r, Http.ENCODING),
                             Http.header(r, Http.TYPE), Http.endpoint(r), r.toolSource().toolType().toolName());
                 }
@@ -133,9 +138,9 @@ final class Traffic implements ProxyRequestHandler, HttpHandler {
 
     private HttpResponse decode(HttpResponseReceived r) {
         Config cfg = engine.config();
-        if (!cfg.decodeToolResponses() || r.toolSource().isFromTool(ToolType.PROXY) || r.body().length() == 0
-                || Http.header(r, Engine.MARKER) != null
-                || (cfg.inScopeOnly() && !r.initiatingRequest().isInScope())) {
+        if (!cfg.decodeToolResponses() || r.toolSource().isFromTool(ToolType.PROXY)
+                || (cfg.inScopeOnly() && !r.initiatingRequest().isInScope()) || Http.isMedia(r)
+                || Http.header(r, Engine.MARKER) != null || r.body().length() == 0) {
             return null;
         }
         Engine.Decoded d = engine.decode(r.body().getBytes(), Http.header(r, Http.ENCODING),

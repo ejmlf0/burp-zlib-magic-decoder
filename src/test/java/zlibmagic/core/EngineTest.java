@@ -16,6 +16,9 @@ import java.util.List;
 import java.util.TreeMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.zip.Adler32;
+import java.util.zip.CRC32;
+import java.util.zip.Checksum;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
@@ -26,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class EngineTest {
@@ -630,6 +634,36 @@ class EngineTest {
         assertArrayEquals(Bytes.concat(b("\"#"), u32(zlib(TEXT).length)), s.prefix());
     }
 
+    /** 값의 첫 바이트가 = (%3D) 여도, 키 뒤의 = 와 묶어 Base64 의 == 로 보지 않는다. */
+    @Test
+    void percentEncodedDataMayStartWithEquals() {
+        byte[] raw = {0};
+        String plain = null;
+        java.util.Random random = new java.util.Random(1);
+        for (int n = 0; raw[0] != '='; n++) {
+            assertTrue(n < 200, "= 로 시작하는 raw deflate 를 만들지 못함");
+            plain = random.ints(150, 0, 9).boxed().toList().toString().replace(" ", "");
+            raw = Codec.compress(b(plain), new Stream.Params(Format.DEFLATE, 6, 7, null));
+        }
+        byte[] prefixed = Bytes.concat(b("="), u32(zlib(TEXT).length), zlib(TEXT));
+        for (int depth = 1; depth <= 3; depth++) {
+            for (boolean lower : List.of(true, false)) {
+                TextCodec codec = new TextCodec(TextCodec.Kind.PERCENT, false, false, depth, lower, false, 0, 0, false);
+                for (int len = 1; len <= 16; len++) {
+                    String key = "a=1&" + "compressedDataValue".substring(0, len) + "=";
+                    byte[] body = Bytes.concat(b(key), codec.encode(raw), b("&z=2"));
+                    assertEquals(List.of(plain), plains(body, FORM), key);
+                    assertArrayEquals(body, tab(body, FORM, 0, plain), key);
+                    String out = new String(tab(body, FORM, 0, EDIT), StandardCharsets.UTF_8);
+                    assertTrue(out.startsWith(key) && out.endsWith("&z=2"), out);
+                    assertEquals(List.of(EDIT), plains(b(out), FORM), key);
+                    Segment s = engine.find(Bytes.concat(b(key), codec.encode(prefixed)), null, FORM).get(0);
+                    assertArrayEquals(sub(prefixed, 0, 5), s.prefix(), key);
+                }
+            }
+        }
+    }
+
     @Test
     void wholeBodyMayBeQuotedOrEndWithNewline() {
         for (String[] t : List.of(new String[]{"\"", "\""}, new String[]{"", "\r\n"})) {
@@ -729,6 +763,79 @@ class EngineTest {
         cfg = cfg.withAutoLengthFields(false);
         assertEquals(c.length, Bytes.readUint(send(d, EDIT), 0, 4, true));
         assertEquals(c.length, Bytes.readUint(tab(body, null, 0, EDIT), 0, 4, true));
+    }
+
+    static byte[] sum(Checksum c, byte[] data, boolean big) {
+        c.update(data, 0, data.length);
+        byte[] out = new byte[4];
+        Bytes.writeUint(out, 0, 4, big, c.getValue());
+        return out;
+    }
+
+    /** 앞에 붙은 체크섬은 Repeater 로 보낼 때도, 탭에서 고칠 때도, 텍스트로 감싼 데이터에서도 새 값이 되어야 한다. */
+    @Test
+    void checksumFieldsAreUpdated() {
+        List<Function<byte[][], byte[]>> heads = List.of(
+                d -> sum(new CRC32(), d[0], true), d -> sum(new CRC32(), d[0], false),
+                d -> sum(new CRC32(), d[1], true), d -> sum(new Adler32(), d[1], false),
+                d -> sum(new Adler32(), d[0], true),
+                d -> Bytes.concat(b("MAGC"), u32(d[0].length), sum(new CRC32(), d[0], true),
+                        sum(new Adler32(), d[1], true), raw(1, 2, 3)));
+        for (int i = 0; i < heads.size(); i++) {
+            byte[] c = zlib(TEXT);
+            byte[] head = heads.get(i).apply(new byte[][]{c, b(TEXT)});
+            byte[] body = Bytes.concat(head, c);
+            for (boolean wrapped : new boolean[]{false, true}) {
+                byte[] in = wrapped ? b(b64(body)) : body;
+                assertArrayEquals(in, send(decode(in), TEXT), "" + i);
+                for (byte[] sent : List.of(send(decode(in), EDIT), tab(in, null, 0, EDIT))) {
+                    byte[] out = wrapped ? Base64.getDecoder().decode(sent) : sent;
+                    byte[] now = sub(out, head.length, out.length);
+                    assertEquals(EDIT, inflate(now, false));
+                    assertArrayEquals(heads.get(i).apply(new byte[][]{now, b(EDIT)}), sub(out, 0, head.length), "" + i);
+                }
+            }
+        }
+    }
+
+    @Test
+    void checksumsOfSeveralStreams() {
+        Function<String[], byte[]> make = t -> {
+            byte[] x = zlib(t[0]);
+            byte[] y = zlib(t[1]);
+            return Bytes.concat(sum(new CRC32(), x, true), x, sum(new CRC32(), y, true), y);
+        };
+        byte[] body = make.apply(new String[]{TEXT, "second " + TEXT});
+        for (int i = 0; i < 2; i++) {
+            byte[] out = tab(body, null, i, EDIT);
+            for (Segment s : engine.find(out, null, null)) {
+                byte[] pre = s.prefix();
+                assertArrayEquals(sum(new CRC32(), s.rawStream(), true), sub(pre, pre.length - 4, pre.length));
+            }
+        }
+    }
+
+    @Test
+    void checksumsAreLeftAloneWhenOffOrTrivial() {
+        byte[] c = zlib(TEXT);
+        byte[] crc = sum(new CRC32(), c, true);
+        byte[] body = Bytes.concat(crc, c);
+        cfg = cfg.withAutoLengthFields(false);
+        assertArrayEquals(crc, sub(send(decode(body), EDIT), 0, 4));
+        assertArrayEquals(crc, sub(tab(body, null, 0, EDIT), 0, 4));
+        // 빈 평문의 CRC-32 는 0, 짧은 평문의 Adler-32 는 0x00010001 같은 흔한 값이다
+        assertTrue(Checksums.find(new byte[8], c, new byte[0]).isEmpty());
+        assertTrue(Checksums.find(raw(0, 1, 0, 1), c, new byte[1]).isEmpty());
+    }
+
+    @Test
+    void damagedChecksumListIsRejected() throws Marker.Invalid {
+        List<Checksums.Field> f = List.of(new Checksums.Field(0, true, false, true), new Checksums.Field(4, false, true, false));
+        assertEquals(f, Checksums.parse(Checksums.format(f), 8));
+        assertTrue(Checksums.parse(null, 8).isEmpty());
+        for (String bad : List.of("", "czb", "czb5", "xzb0", "czb-1", "czb99999999999")) {
+            assertThrows(Marker.Invalid.class, () -> Checksums.parse(bad, 8), bad);
+        }
     }
 
     static LengthFields.Sample sample(byte[] prefix, int c, int p) {

@@ -155,6 +155,10 @@ public final class Engine {
                 Arrays.copyOfRange(body, s.end(), body.length));
         if (o.prefix.length > 0) {
             m.put("clen", "" + s.stream().len()).put("plen", "" + s.plain().length);
+            List<Checksums.Field> sums = keepOriginal ? Checksums.find(o.prefix, s.rawStream(), s.plain()) : List.of();
+            if (!sums.isEmpty()) {
+                m.put("ck", Checksums.format(sums));
+            }
         }
         if (o.size() * 4 / 3 <= cfg.inlineLimit()) {
             m.put("pre", o.prefix).put("suf", o.suffix);
@@ -205,8 +209,9 @@ public final class Engine {
                 if (config.get().autoLengthFields() && clen >= 0) {
                     pre = LengthFields.update(new LengthFields.Sample(pre, clen, m.getInt("plen", -1), o.suffix.length),
                             comp.length, plain.length, samplesFor(endpoint, 0), log);
+                    pre = Checksums.update(pre, Checksums.parse(m.get("ck"), pre.length), comp, plain, log);
                 }
-                data = Bytes.concat(PrefixAdjuster.adjust(pre, comp, plain), comp, o.suffix);
+                data = Bytes.concat(pre, comp, o.suffix);
             }
             byte[] body = Bytes.concat(o.outerPrefix, codec == null || unchanged ? data : codec.encode(data),
                     o.outerSuffix);
@@ -286,10 +291,15 @@ public final class Engine {
     }
 
     // ---------- 마커 없이 나가는 요청 ----------
+    /** checkMissingMarker 로 확인할 곳인지. 평문으로 바꾼 적이 없는 곳이면 바디를 읽을 필요가 없다. */
+    public boolean decodedBefore(String endpoint) {
+        return config.get().warnMissingMarker() && endpoints.get(endpoint) != null;
+    }
+
     /** 디코딩했던 곳으로 마커도 없고 압축도 풀리지 않는 바디가 나가면 한 번 경고한다. 요청은 막지 않는다. */
     public void checkMissingMarker(byte[] body, String encoding, String contentType, String endpoint, String tool) {
         Config cfg = config.get();
-        if (!cfg.warnMissingMarker() || body.length == 0 || endpoints.get(endpoint) == null) {
+        if (body.length == 0 || !decodedBefore(endpoint)) {
             return;
         }
         boolean binary = Bytes.isBinary(body);

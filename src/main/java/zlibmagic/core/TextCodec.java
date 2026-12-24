@@ -560,6 +560,7 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
     private static Token base64Token(byte[] b, int start, boolean form, boolean join) {
         StringBuilder sb = new StringBuilder();
         int pads = 0;
+        int padDepth = 0;           // 첫 = 를 퍼센트 인코딩한 횟수
         int escaped = 0;            // 퍼센트 인코딩을 겹친 횟수
         boolean lower = false;
         boolean plain = true;       // 이스케이프, 줄바꿈, = 이 없음
@@ -582,8 +583,11 @@ record TextCodec(Kind kind, boolean urlSafe, boolean padding, int escape, boolea
                 c = e[0];
                 size = e[1];
             }
-            if (c == '=' && sb.length() > 0 && pads < 2 && (sb.length() + pads) % 4 >= 2) {
+            // ab=%3d... 처럼 표기가 다른 = 가 이어지면 앞은 폼의 키 뒤에 붙은 = 이고 뒤는 값의 첫 바이트다
+            if (c == '=' && sb.length() > 0 && pads < 2 && (sb.length() + pads) % 4 >= 2
+                    && (pads == 0 || depth == padDepth)) {
                 pads++;
+                padDepth = depth;
             } else if (pads == 0 && isB64(c) && !trailing) {
                 sb.append((char) c);
             } else {

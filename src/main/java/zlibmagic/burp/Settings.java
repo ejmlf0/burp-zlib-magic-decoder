@@ -69,9 +69,9 @@ final class Settings implements Supplier<Config> {
                         bool(t("Looks in Content-Encoding: deflate bodies and in text-wrapped data.",
                                 "Content-Encoding: deflate 본문과 텍스트로 감싼 데이터에서 찾습니다."), RAW, D.rawDeflate()),
                         bool(t("Also finds gzip streams.", "gzip 형식도 찾습니다."), GZIP, D.gzip()),
-                        bool(t("When you edit the plaintext, also updates length values stored in"
+                        bool(t("When you edit the plaintext, also updates length and checksum values in"
                                 + " front of the compressed data.",
-                                "평문을 고치면 압축 데이터 앞의 길이 값도 새 길이로 바꿉니다."), LENGTH, D.autoLengthFields()),
+                                "평문을 고치면 압축 데이터 앞의 길이와 체크섬 값도 새 값으로 바꿉니다."), LENGTH, D.autoLengthFields()),
                         bool(t("Warns when plaintext without the marker header is sent to an"
                                 + " endpoint that was decoded before.",
                                 "디코딩했던 곳으로 마커 없는 평문이 나가면 경고합니다."), WARN, D.warnMissingMarker()),

@@ -111,10 +111,11 @@ public record Segment(int index, int count, int start, int end, TextCodec codec,
                         inner.length - stream.end()), covered - stream.len() + comp.length, -1, List.of(), log);
                 System.arraycopy(top, 0, pre, 0, top.length);
             }
-            byte[] near = LengthFields.update(sample(), comp.length, plain.length, samples, log);
+            LengthFields.Sample old = sample();
+            byte[] near = LengthFields.update(old, comp.length, plain.length, samples, log);
+            near = Checksums.update(near, Checksums.find(old.prefix(), rawStream(), stream.plain()), comp, plain, log);
             System.arraycopy(near, 0, pre, before, near.length);
         }
-        pre = PrefixAdjuster.adjust(pre, comp, plain);
         return Bytes.concat(pre, comp, suffix());
     }
 }
